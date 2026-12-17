@@ -168,11 +168,21 @@ func renderCNINetworkConfig(networkName, nadName string, spec SpecGetter, uplink
 		if err := validateIPAM(cfg.IPAM); err != nil {
 			return nil, err
 		}
-		if ipamEnabled(cfg.IPAM) && len(cfg.Subnets) == 0 {
+		if ipamRequiresSubnets(cfg.IPAM) && len(cfg.Subnets) == 0 {
 			return nil, config.NewSubnetsRequiredError()
 		}
-		if !ipamEnabled(cfg.IPAM) && len(cfg.Subnets) > 0 {
+		if !ipamRequiresSubnets(cfg.IPAM) && len(cfg.Subnets) > 0 {
 			return nil, config.NewSubnetsMustBeUnsetError()
+		}
+		if ipamExternal(cfg.IPAM) {
+			if cfg.Role != userdefinednetworkv1.NetworkRolePrimary {
+				return nil, fmt.Errorf("ipam.mode %q is only supported for Primary networks", userdefinednetworkv1.IPAMExternal)
+			}
+			if len(cfg.ReservedSubnets) > 0 {
+				return nil, fmt.Errorf("reservedSubnets is not supported with ipam.mode %q", userdefinednetworkv1.IPAMExternal)
+			}
+			netConfSpec.IPAMMode = types.IPAMModeExternal
+			netConfSpec.ExternalIPAM = renderExternalIPAM(cfg.IPAM)
 		}
 
 		netConfSpec.Role = strings.ToLower(string(cfg.Role))
@@ -198,10 +208,13 @@ func renderCNINetworkConfig(networkName, nadName string, spec SpecGetter, uplink
 		if err := validateIPAM(cfg.IPAM); err != nil {
 			return nil, err
 		}
-		if ipamEnabled(cfg.IPAM) && len(cfg.Subnets) == 0 {
+		if ipamExternal(cfg.IPAM) {
+			return nil, fmt.Errorf("ipam.mode %q is only supported for Layer2 topology", userdefinednetworkv1.IPAMExternal)
+		}
+		if ipamRequiresSubnets(cfg.IPAM) && len(cfg.Subnets) == 0 {
 			return nil, config.NewSubnetsRequiredError()
 		}
-		if !ipamEnabled(cfg.IPAM) && len(cfg.Subnets) > 0 {
+		if !ipamRequiresSubnets(cfg.IPAM) && len(cfg.Subnets) > 0 {
 			return nil, config.NewSubnetsMustBeUnsetError()
 		}
 		if cfg.IPAM != nil && cfg.IPAM.Mode == userdefinednetworkv1.IPAMDHCP {
@@ -289,6 +302,24 @@ func renderCNINetworkConfig(networkName, nadName string, spec SpecGetter, uplink
 			"type": netConfSpec.IPAM.Type,
 		}
 	}
+	// External IPAM keeps the subnets rendered above: the plugin chooses the
+	// address, OVN-Kubernetes still programs the topology from the subnet.
+	if netConfSpec.IPAMMode != "" {
+		cniNetConf["ipamMode"] = netConfSpec.IPAMMode
+	}
+	if netConfSpec.ExternalIPAM != nil {
+		externalIPAM := map[string]interface{}{
+			"name": netConfSpec.ExternalIPAM.Name,
+			"url":  netConfSpec.ExternalIPAM.URL,
+		}
+		if len(netConfSpec.ExternalIPAM.CABundle) > 0 {
+			externalIPAM["caBundle"] = netConfSpec.ExternalIPAM.CABundle
+		}
+		if netConfSpec.ExternalIPAM.TimeoutSeconds > 0 {
+			externalIPAM["timeoutSeconds"] = netConfSpec.ExternalIPAM.TimeoutSeconds
+		}
+		cniNetConf["externalIPAM"] = externalIPAM
+	}
 	if len(netConfSpec.ExcludeSubnets) > 0 {
 		cniNetConf["excludeSubnets"] = netConfSpec.ExcludeSubnets
 	}
@@ -368,18 +399,62 @@ func localnetMTU(desiredMTU int32) int {
 	return mtu
 }
 
+// ipamEnabled reports whether OVN-Kubernetes itself allocates the addresses on
+// this network, which is the case for the default Enabled mode. Disabled, DHCP
+// and External all hand allocation to something else.
 func ipamEnabled(ipam *userdefinednetworkv1.IPAMConfig) bool {
 	return ipam == nil || ipam.Mode == "" || ipam.Mode == userdefinednetworkv1.IPAMEnabled
+}
+
+// ipamExternal reports whether addresses come from an external IPAM plugin
+// over HTTP rather than from OVN-Kubernetes' own allocator.
+func ipamExternal(ipam *userdefinednetworkv1.IPAMConfig) bool {
+	return ipam != nil && ipam.Mode == userdefinednetworkv1.IPAMExternal
+}
+
+// ipamRequiresSubnets reports whether the network must declare subnets.
+//
+// External mode needs them even though OVN-Kubernetes does not allocate from
+// them: the plugin picks each address, but OVN-Kubernetes still derives the
+// gateway IP, routes, port security ranges and network policies from the
+// subnet. This is what separates it from Disabled and DHCP, where subnets must
+// be absent.
+func ipamRequiresSubnets(ipam *userdefinednetworkv1.IPAMConfig) bool {
+	return ipamEnabled(ipam) || ipamExternal(ipam)
 }
 
 func validateIPAM(ipam *userdefinednetworkv1.IPAMConfig) error {
 	if ipam == nil {
 		return nil
 	}
-	if ipam.Lifecycle == userdefinednetworkv1.IPAMLifecyclePersistent && !ipamEnabled(ipam) {
+	// Persistent works on External too: the IPAMClaim reference is handed to
+	// the plugin as the allocation owner, so the plugin is the one that
+	// keeps the address across pod restarts.
+	if ipam.Lifecycle == userdefinednetworkv1.IPAMLifecyclePersistent &&
+		!ipamEnabled(ipam) && !ipamExternal(ipam) {
 		return config.NewIPAMLifecycleNotSupportedError()
 	}
+	if ipam.ExternalIPAM != nil && !ipamExternal(ipam) {
+		return fmt.Errorf("externalIPAM is only supported when ipam.mode is %q", userdefinednetworkv1.IPAMExternal)
+	}
+	if ipamExternal(ipam) && (ipam.ExternalIPAM == nil || ipam.ExternalIPAM.URL == "") {
+		return fmt.Errorf("ipam.mode %q requires externalIPAM.url", userdefinednetworkv1.IPAMExternal)
+	}
 	return nil
+}
+
+// renderExternalIPAM converts the CRD connection descriptor into its NAD
+// equivalent. The client credential is not part of it; see ExternalIPAMConfig.
+func renderExternalIPAM(ipam *userdefinednetworkv1.IPAMConfig) *ovncnitypes.ExternalIPAMConfig {
+	if !ipamExternal(ipam) || ipam.ExternalIPAM == nil {
+		return nil
+	}
+	return &ovncnitypes.ExternalIPAMConfig{
+		Name:           ipam.ExternalIPAM.Name,
+		URL:            ipam.ExternalIPAM.URL,
+		CABundle:       ipam.ExternalIPAM.CABundle,
+		TimeoutSeconds: ipam.ExternalIPAM.TimeoutSeconds,
+	}
 }
 
 func renderJoinSubnets(role userdefinednetworkv1.NetworkRole, joinSubnetes []userdefinednetworkv1.CIDR) []userdefinednetworkv1.CIDR {

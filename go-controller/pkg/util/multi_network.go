@@ -4,6 +4,7 @@
 package util
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -75,6 +76,17 @@ type NetInfo interface {
 	// Subnets presence instead. The only supported value for now is "dhcp"
 	// (that delegates IPAM to an external DHCP server).
 	IPAMType() string
+
+	// IPAMMode returns who assigns pod addresses on this network. It is ""
+	// when OVN-Kubernetes is the allocator, which covers the Enabled,
+	// Disabled and DHCP CRD modes and every non-user-defined network.
+	// types.IPAMModeExternal means an external IPAM plugin allocates
+	// instead, described by ExternalIPAM.
+	IPAMMode() string
+
+	// ExternalIPAM returns how to reach the external IPAM plugin. It is
+	// non-nil only when IPAMMode() is types.IPAMModeExternal.
+	ExternalIPAM() *ovncnitypes.ExternalIPAMConfig
 
 	// dynamic information, can change over time
 
@@ -749,6 +761,17 @@ func (nInfo *DefaultNetInfo) IPAMType() string {
 	return ""
 }
 
+// IPAMMode returns "": the default network is always allocated by
+// OVN-Kubernetes itself.
+func (nInfo *DefaultNetInfo) IPAMMode() string {
+	return ""
+}
+
+// ExternalIPAM returns nil: the default network never delegates allocation.
+func (nInfo *DefaultNetInfo) ExternalIPAM() *ovncnitypes.ExternalIPAMConfig {
+	return nil
+}
+
 // userDefinedNetInfo holds the network name information for a User Defined Network if non-nil
 type userDefinedNetInfo struct {
 	mutableNetInfo
@@ -785,6 +808,13 @@ type userDefinedNetInfo struct {
 	// subnets presence instead. The only supported value for now is "dhcp"
 	// (that delegates IPAM to an external DHCP server).
 	ipamType string
+
+	// ipamMode is the NAD "ipamMode" value: "" when OVN-Kubernetes
+	// allocates, types.IPAMModeExternal when an external plugin does.
+	ipamMode string
+	// externalIPAM is the plugin connection descriptor, non-nil only when
+	// ipamMode is types.IPAMModeExternal.
+	externalIPAM *ovncnitypes.ExternalIPAMConfig
 }
 
 func (nInfo *userDefinedNetInfo) GetNetInfo() NetInfo {
@@ -1036,6 +1066,16 @@ func (nInfo *userDefinedNetInfo) IPAMType() string {
 	return nInfo.ipamType
 }
 
+// IPAMMode returns who allocates pod addresses on this network.
+func (nInfo *userDefinedNetInfo) IPAMMode() string {
+	return nInfo.ipamMode
+}
+
+// ExternalIPAM returns the external IPAM plugin connection descriptor.
+func (nInfo *userDefinedNetInfo) ExternalIPAM() *ovncnitypes.ExternalIPAMConfig {
+	return nInfo.externalIPAM
+}
+
 // IPMode returns the ipv4/ipv6 mode
 func (nInfo *userDefinedNetInfo) IPMode() (bool, bool) {
 	return nInfo.ipv4mode, nInfo.ipv6mode
@@ -1134,6 +1174,15 @@ func (nInfo *userDefinedNetInfo) canReconcile(other NetInfo) bool {
 	if nInfo.ipamType != other.IPAMType() {
 		return false
 	}
+	if nInfo.ipamMode != other.IPAMMode() {
+		return false
+	}
+	// A changed plugin endpoint means allocations would start coming from a
+	// different pool than the ones already handed out, so it needs a
+	// delete+create rather than an in-place update.
+	if !externalIPAMEqual(nInfo.externalIPAM, other.ExternalIPAM()) {
+		return false
+	}
 	if nInfo.Transport() != other.Transport() {
 		return false
 	}
@@ -1218,6 +1267,16 @@ func cidrNetworkEntriesEqual(a, b []config.CIDRNetworkEntry) bool {
 	return slices.EqualFunc(a, b, equal)
 }
 
+func externalIPAMEqual(a, b *ovncnitypes.ExternalIPAMConfig) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Name == b.Name &&
+		a.URL == b.URL &&
+		a.TimeoutSeconds == b.TimeoutSeconds &&
+		bytes.Equal(a.CABundle, b.CABundle)
+}
+
 func (nInfo *userDefinedNetInfo) copy() *userDefinedNetInfo {
 	// everything here is immutable
 	c := &userDefinedNetInfo{
@@ -1242,6 +1301,8 @@ func (nInfo *userDefinedNetInfo) copy() *userDefinedNetInfo {
 		outboundSNAT:          nInfo.outboundSNAT,
 		uplink:                nInfo.uplink,
 		ipamType:              nInfo.ipamType,
+		ipamMode:              nInfo.ipamMode,
+		externalIPAM:          nInfo.externalIPAM,
 		macSecurityMode:       nInfo.macSecurityMode,
 	}
 	// copy mutables
@@ -1348,6 +1409,8 @@ func newLayer2NetConfInfo(netconf *ovncnitypes.NetConf) (MutableNetInfo, error) 
 		evpn:                  netconf.EVPN,
 		uplink:                netconf.Uplink,
 		macSecurityMode:       netconf.MACSecurityMode,
+		ipamMode:              netconf.IPAMMode,
+		externalIPAM:          netconf.ExternalIPAM,
 		mutableNetInfo: mutableNetInfo{
 			id:      types.InvalidID,
 			nads:    sets.Set[string]{},
@@ -1682,6 +1745,48 @@ func ParseNetConf(netattachdef *nettypes.NetworkAttachmentDefinition) (*ovncnity
 	return netconf, nil
 }
 
+// validateExternalIPAM enforces the constraints the CUDN CEL rules already
+// apply at admission, so a hand-written NAD cannot reach the external IPAM
+// code path in a shape it cannot handle.
+//
+// Unlike ipam.type dhcp, external mode keeps subnets: the plugin picks the
+// address but OVN-Kubernetes still programs the datapath from the subnet, so
+// an external network without subnets has nothing to build a topology from.
+func validateExternalIPAM(nadName string, netconf *ovncnitypes.NetConf) error {
+	if netconf.IPAMMode == "" {
+		if netconf.ExternalIPAM != nil {
+			return fmt.Errorf("error parsing Network Attachment Definition %s: externalIPAM is only allowed when ipamMode is %q",
+				nadName, types.IPAMModeExternal)
+		}
+		return nil
+	}
+	if netconf.IPAMMode != types.IPAMModeExternal {
+		return fmt.Errorf("error parsing Network Attachment Definition %s: invalid ipamMode %q, the only supported value is %q",
+			nadName, netconf.IPAMMode, types.IPAMModeExternal)
+	}
+	if netconf.Topology != types.Layer2Topology {
+		return fmt.Errorf("error parsing Network Attachment Definition %s: ipamMode %q is only supported with layer2 topology",
+			nadName, netconf.IPAMMode)
+	}
+	if netconf.Role != types.NetworkRolePrimary {
+		return fmt.Errorf("error parsing Network Attachment Definition %s: ipamMode %q is only supported for primary networks",
+			nadName, netconf.IPAMMode)
+	}
+	if netconf.Subnets == "" {
+		return fmt.Errorf("error parsing Network Attachment Definition %s: ipamMode %q requires the subnets attribute",
+			nadName, netconf.IPAMMode)
+	}
+	if netconf.ReservedSubnets != "" {
+		return fmt.Errorf("error parsing Network Attachment Definition %s: reservedSubnets is not supported with ipamMode %q",
+			nadName, netconf.IPAMMode)
+	}
+	if netconf.ExternalIPAM == nil || netconf.ExternalIPAM.URL == "" {
+		return fmt.Errorf("error parsing Network Attachment Definition %s: ipamMode %q requires externalIPAM.url",
+			nadName, netconf.IPAMMode)
+	}
+	return nil
+}
+
 func ValidateNetConf(nadName string, netconf *ovncnitypes.NetConf) error {
 	if netconf.Name != types.DefaultNetworkName {
 		if netconf.NADName != nadName {
@@ -1732,6 +1837,10 @@ func ValidateNetConf(nadName string, netconf *ovncnitypes.NetConf) error {
 	if netconf.IPAM.Type == types.IPAMTypeDHCP && netconf.Subnets != "" {
 		return fmt.Errorf("error parsing Network Attachment Definition %s: ipam.type %q cannot be used together with the subnets attribute; "+
 			"addresses are assigned by the external DHCP server", nadName, netconf.IPAM.Type)
+	}
+
+	if err := validateExternalIPAM(nadName, netconf); err != nil {
+		return err
 	}
 
 	// Validate transport if specified

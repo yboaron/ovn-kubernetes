@@ -324,6 +324,17 @@ const (
 	// reports the DHCP-assigned ones.
 	IPAMTypeDHCP = "dhcp"
 
+	// IPAMModeExternal is the NAD "ipamMode" value that delegates address
+	// assignment on a primary Layer2 network to an external IPAM plugin
+	// reached over HTTP (OKEP-6831). Unlike IPAMTypeDHCP this is not a CNI
+	// ipam.type: the node-side CNI is unaffected, because cluster-manager
+	// still writes the result into the pod annotation exactly as it does
+	// when it allocates the address itself.
+	//
+	// The empty value means OVN-Kubernetes is the allocator; whether it
+	// actually allocates is inferred from the subnets presence as before.
+	IPAMModeExternal = "external"
+
 	// different types of network roles
 	// defined in CNI netconf as a user-defined network
 	NetworkRolePrimary   = "primary"

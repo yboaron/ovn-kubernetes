@@ -112,6 +112,22 @@ type NetConf struct {
 	// external connectivity.
 	Uplink string `json:"uplink,omitempty"`
 
+	// IPAMMode selects who assigns pod addresses on this network.
+	// Empty (the default) means OVN-Kubernetes allocates from Subnets.
+	// "external" delegates allocation to the plugin described by ExternalIPAM,
+	// and is only valid on a primary layer2 network.
+	//
+	// This is distinct from the CNI-level IPAM.Type used for "dhcp": the
+	// node-side CNI sees no difference in external mode, because
+	// cluster-manager still writes the allocated address into the pod
+	// annotation. Subnets stays populated so the datapath can still be
+	// programmed (gateway IPs, routes, port security, policies).
+	IPAMMode string `json:"ipamMode,omitempty"`
+
+	// ExternalIPAM describes how to reach the external IPAM plugin.
+	// Set only when IPAMMode is "external".
+	ExternalIPAM *ExternalIPAMConfig `json:"externalIPAM,omitempty"`
+
 	// PciAddrs in case of using sriov or Auxiliry device name in case of SF
 	DeviceID string `json:"deviceID,omitempty"`
 	// LogFile to log all the messages from cni shim binary to
@@ -144,31 +160,33 @@ func (n NetConf) MarshalJSON() ([]byte, error) {
 	type cniConf cnitypes.PluginConf
 	type netConf struct {
 		cniConf
-		Role                  string      `json:"role,omitempty"`
-		Topology              string      `json:"topology,omitempty"`
-		NADName               string      `json:"netAttachDefName,omitempty"`
-		MTU                   int         `json:"mtu,omitempty"`
-		Subnets               string      `json:"subnets,omitempty"`
-		ExcludeSubnets        string      `json:"excludeSubnets,omitempty"`
-		ReservedSubnets       string      `json:"reservedSubnets,omitempty"`
-		InfrastructureSubnets string      `json:"infrastructureSubnets,omitempty"`
-		JoinSubnet            string      `json:"joinSubnet,omitempty"`
-		TransitSubnet         string      `json:"transitSubnet,omitempty"`
-		DefaultGatewayIPs     string      `json:"defaultGatewayIPs,omitempty"`
-		VLANID                int         `json:"vlanID,omitempty"`
-		AllowPersistentIPs    bool        `json:"allowPersistentIPs,omitempty"`
-		PhysicalNetworkName   string      `json:"physicalNetworkName,omitempty"`
-		MACSecurityMode       string      `json:"macSecurityMode,omitempty"`
-		Transport             string      `json:"transport,omitempty"`
-		OutboundSNAT          string      `json:"outboundSNAT,omitempty"`
-		EVPN                  *EVPNConfig `json:"evpn,omitempty"`
-		Uplink                string      `json:"uplink,omitempty"`
-		DeviceID              string      `json:"deviceID,omitempty"`
-		LogFile               string      `json:"logFile,omitempty"`
-		LogLevel              string      `json:"logLevel,omitempty"`
-		LogFileMaxSize        int         `json:"logfile-maxsize"`
-		LogFileMaxBackups     int         `json:"logfile-maxbackups"`
-		LogFileMaxAge         int         `json:"logfile-maxage"`
+		Role                  string              `json:"role,omitempty"`
+		Topology              string              `json:"topology,omitempty"`
+		NADName               string              `json:"netAttachDefName,omitempty"`
+		MTU                   int                 `json:"mtu,omitempty"`
+		Subnets               string              `json:"subnets,omitempty"`
+		ExcludeSubnets        string              `json:"excludeSubnets,omitempty"`
+		ReservedSubnets       string              `json:"reservedSubnets,omitempty"`
+		InfrastructureSubnets string              `json:"infrastructureSubnets,omitempty"`
+		JoinSubnet            string              `json:"joinSubnet,omitempty"`
+		TransitSubnet         string              `json:"transitSubnet,omitempty"`
+		DefaultGatewayIPs     string              `json:"defaultGatewayIPs,omitempty"`
+		VLANID                int                 `json:"vlanID,omitempty"`
+		AllowPersistentIPs    bool                `json:"allowPersistentIPs,omitempty"`
+		PhysicalNetworkName   string              `json:"physicalNetworkName,omitempty"`
+		MACSecurityMode       string              `json:"macSecurityMode,omitempty"`
+		Transport             string              `json:"transport,omitempty"`
+		OutboundSNAT          string              `json:"outboundSNAT,omitempty"`
+		EVPN                  *EVPNConfig         `json:"evpn,omitempty"`
+		Uplink                string              `json:"uplink,omitempty"`
+		IPAMMode              string              `json:"ipamMode,omitempty"`
+		ExternalIPAM          *ExternalIPAMConfig `json:"externalIPAM,omitempty"`
+		DeviceID              string              `json:"deviceID,omitempty"`
+		LogFile               string              `json:"logFile,omitempty"`
+		LogLevel              string              `json:"logLevel,omitempty"`
+		LogFileMaxSize        int                 `json:"logfile-maxsize"`
+		LogFileMaxBackups     int                 `json:"logfile-maxbackups"`
+		LogFileMaxAge         int                 `json:"logfile-maxage"`
 		RuntimeConfig         struct {
 			CNIDeviceInfoFile string `json:"CNIDeviceInfoFile,omitempty"`
 		} `json:"runtimeConfig,omitempty"`
@@ -194,6 +212,8 @@ func (n NetConf) MarshalJSON() ([]byte, error) {
 		OutboundSNAT:          n.OutboundSNAT,
 		EVPN:                  n.EVPN,
 		Uplink:                n.Uplink,
+		IPAMMode:              n.IPAMMode,
+		ExternalIPAM:          n.ExternalIPAM,
 		DeviceID:              n.DeviceID,
 		LogFile:               n.LogFile,
 		LogLevel:              n.LogLevel,
@@ -202,6 +222,32 @@ func (n NetConf) MarshalJSON() ([]byte, error) {
 		LogFileMaxAge:         n.LogFileMaxAge,
 		RuntimeConfig:         n.RuntimeConfig,
 	})
+}
+
+// ExternalIPAMConfig describes how to reach the external IPAM plugin that owns
+// address assignment for this network. It mirrors the CUDN
+// `ipam.externalIPAM` field; see
+// pkg/allocator/ip/external/CONTRACT.md for the wire contract.
+//
+// The client credential is deliberately absent: this config is identical on
+// every cluster sharing the network, so a credential here would give them all
+// the same identity. It comes from the per-cluster --external-ipam-cert-dir.
+type ExternalIPAMConfig struct {
+	// Name is a human-readable identifier for the plugin instance, used in
+	// logs and events to tell backends apart.
+	Name string `json:"name"`
+
+	// URL is the plugin's base URL. Must be routable from the node network
+	// namespace, so a *.svc.cluster.local name will not work.
+	URL string `json:"url"`
+
+	// CABundle is a PEM-encoded CA bundle used to verify the plugin's server
+	// certificate. Empty means use the system trust store.
+	CABundle []byte `json:"caBundle,omitempty"`
+
+	// TimeoutSeconds bounds a single request to the plugin. Zero means use
+	// the client default.
+	TimeoutSeconds int32 `json:"timeoutSeconds,omitempty"`
 }
 
 // EVPNConfig contains EVPN-specific configuration for the network.

@@ -8,6 +8,7 @@ package mocks
 import (
 	net "net"
 
+	types "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/cni/types"
 	config "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/config"
 	util "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/util"
 	mock "github.com/stretchr/testify/mock"
@@ -176,6 +177,26 @@ func (_m *NetInfo) ExcludeSubnets() []*net.IPNet {
 	} else {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).([]*net.IPNet)
+		}
+	}
+
+	return r0
+}
+
+// ExternalIPAM provides a mock function with no fields
+func (_m *NetInfo) ExternalIPAM() *types.ExternalIPAMConfig {
+	ret := _m.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for ExternalIPAM")
+	}
+
+	var r0 *types.ExternalIPAMConfig
+	if rf, ok := ret.Get(0).(func() *types.ExternalIPAMConfig); ok {
+		r0 = rf()
+	} else {
+		if ret.Get(0) != nil {
+			r0 = ret.Get(0).(*types.ExternalIPAMConfig)
 		}
 	}
 
@@ -647,6 +668,24 @@ func (_m *NetInfo) GetTunnelKeys() []int {
 		if ret.Get(0) != nil {
 			r0 = ret.Get(0).([]int)
 		}
+	}
+
+	return r0
+}
+
+// IPAMMode provides a mock function with no fields
+func (_m *NetInfo) IPAMMode() string {
+	ret := _m.Called()
+
+	if len(ret) == 0 {
+		panic("no return value specified for IPAMMode")
+	}
+
+	var r0 string
+	if rf, ok := ret.Get(0).(func() string); ok {
+		r0 = rf()
+	} else {
+		r0 = ret.Get(0).(string)
 	}
 
 	return r0
