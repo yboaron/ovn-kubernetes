@@ -761,6 +761,18 @@ type ClusterManagerConfig struct {
 	V4TransitSubnet string `gcfg:"v4-transit-subnet"`
 	// V6TransitSubnet to be used in the cluster for interconnecting multiple zones
 	V6TransitSubnet string `gcfg:"v6-transit-subnet"`
+	// ClusterName identifies this cluster to an external IPAM plugin. The
+	// plugin scopes every pool and allocation by it, so two clusters
+	// sharing a pool must not use the same value. Required for networks
+	// with ipam.mode External, unused otherwise.
+	ClusterName string `gcfg:"cluster-name"`
+	// ExternalIPAMCertDir holds the client certificate (tls.crt, tls.key)
+	// this cluster presents to an external IPAM plugin.
+	//
+	// Accepted but unused in v1, which does not yet do mTLS: the directory
+	// is provisioned by Helm now so that enabling mTLS later is a
+	// client-side change only, with no redeploy of the Secret mount.
+	ExternalIPAMCertDir string `gcfg:"external-ipam-cert-dir"`
 }
 
 // NoOverlayConfig holds configuration for no-overlay mode
@@ -1991,6 +2003,20 @@ var ClusterManagerFlags = []cli.Flag{
 		Usage:       "The v6 transit switch subnet used for assigning transit switch and transit router IPv6 addresses for interconnect",
 		Destination: &cliConfig.ClusterManager.V6TransitSubnet,
 		Value:       ClusterManager.V6TransitSubnet,
+	},
+	&cli.StringFlag{
+		Name: "cluster-name",
+		Usage: "Identity of this cluster when talking to an external IPAM plugin (ipam.mode External). " +
+			"Clusters sharing an IPAM pool must each use a distinct value. Required for External IPAM networks",
+		Destination: &cliConfig.ClusterManager.ClusterName,
+		Value:       ClusterManager.ClusterName,
+	},
+	&cli.StringFlag{
+		Name: "external-ipam-cert-dir",
+		Usage: "Directory holding the client certificate (tls.crt, tls.key) presented to an external IPAM plugin. " +
+			"Accepted but not yet used; mTLS is not implemented",
+		Destination: &cliConfig.ClusterManager.ExternalIPAMCertDir,
+		Value:       ClusterManager.ExternalIPAMCertDir,
 	},
 }
 

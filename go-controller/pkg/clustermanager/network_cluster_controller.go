@@ -26,6 +26,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/id"
+	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/ip/external"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/ip/subnet"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/mac"
 	annotationalloc "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/pod"
@@ -71,6 +72,12 @@ type networkClusterController struct {
 	nodeAllocator       *node.NodeAllocator
 	ipamClaimReconciler *persistentips.IPAMClaimReconciler
 	subnetAllocator     subnet.Allocator
+
+	// externalIPAMAllocator is the same object as subnetAllocator when the
+	// network delegates IPAM to an external plugin. It is kept separately
+	// for the pool lifecycle calls, which are not part of the allocator
+	// interface. Nil for every other network.
+	externalIPAMAllocator *external.Allocator
 
 	networkManager networkmanager.Interface
 
@@ -419,6 +426,35 @@ func (ncc *networkClusterController) init(ctx context.Context) error {
 		}
 		ncc.subnetAllocator = ipAllocator
 
+		// Declare the pool before any pod can ask for an address from
+		// it. Registration is idempotent for an identical pool, so a
+		// restart re-confirms rather than conflicts.
+		if externalAllocator, ok := ipAllocator.(*external.Allocator); ok {
+			ncc.externalIPAMAllocator = externalAllocator
+			if err := externalAllocator.Register(ctx); err != nil {
+				return err
+			}
+			// TODO(OKEP-6831): run the restart reconcile here, once the
+			// set of live workload IDs can be built reliably.
+			//
+			// Pods deleted while cluster-manager was down leave
+			// allocations behind, and unlike Enabled mode there is no
+			// local bitmap whose absence would reveal them -- the
+			// plugin is the only record. external.Allocator.
+			// ReleaseOrphans walks the plugin's listing and releases
+			// anything not in a live set, but building that set means
+			// reproducing the pod-to-NAD mapping that
+			// pod.PodAllocator.Sync already does internally, and a set
+			// that is merely incomplete would release addresses from
+			// under running pods. Wiring it to that sync is the next
+			// step.
+			//
+			// A plain restart does not leak in the meantime:
+			// allocations are keyed by workload_id, so re-asserting an
+			// existing pod's address is idempotent. Only pods deleted
+			// during the outage are affected.
+		}
+
 		var (
 			podAllocationAnnotator *annotationalloc.PodAnnotationAllocator
 			ipamClaimsReconciler   persistentips.PersistentAllocations
@@ -748,6 +784,13 @@ func (ncc *networkClusterController) Stop() {
 	if ncc.podHandler != nil {
 		ncc.watchFactory.RemovePodHandler(ncc.podHandler)
 	}
+
+	// Stop is also the shutdown path, where the network still exists and
+	// its allocations must survive. Drop the pooled connections only; the
+	// pool is deregistered from Cleanup, which runs on deletion.
+	if ncc.externalIPAMAllocator != nil {
+		ncc.externalIPAMAllocator.Close()
+	}
 }
 
 func (ncc *networkClusterController) newRetryFramework(objectType reflect.Type, hasUpdateFunc bool) *objretry.RetryFramework {
@@ -777,7 +820,43 @@ func (ncc *networkClusterController) Cleanup(ctx context.Context) error {
 		}
 	}
 
+	ncc.deregisterExternalIPAM(ctx)
+
 	return nil
+}
+
+// deregisterExternalIPAM drops this cluster's pool registration when an
+// External IPAM network is deleted.
+//
+// Best effort by design: the CUDN is going away either way, and the shared
+// pool survives for other clusters until the last one leaves, so a failure
+// here leaves a stale registration rather than losing anyone's addresses. The
+// plugin also rejects deregistration while this cluster still holds
+// allocations, which is expected if pod releases have not finished draining.
+func (ncc *networkClusterController) deregisterExternalIPAM(ctx context.Context) {
+	allocator := ncc.externalIPAMAllocator
+	if allocator == nil {
+		if ncc.IPAMMode() != types.IPAMModeExternal {
+			return
+		}
+		// Cleanup can run for a network this process never initialized,
+		// for instance when the CUDN is deleted while cluster-manager
+		// was down. Build a throwaway client so the registration left
+		// by the previous process is still dropped.
+		var err error
+		allocator, err = external.NewAllocator(ncc.GetNetInfo(), config.ClusterManager.ClusterName)
+		if err != nil {
+			klog.Errorf("Failed to build an external IPAM client to deregister network %q: %v",
+				ncc.GetNetworkName(), err)
+			return
+		}
+		defer allocator.Close()
+	}
+
+	if err := allocator.Deregister(ctx); err != nil {
+		klog.Errorf("Failed to deregister network %q from external IPAM, the pool registration may be stale: %v",
+			ncc.GetNetworkName(), err)
+	}
 }
 
 // getNewSubnets returns subnets that are in new but not in old
@@ -1050,8 +1129,17 @@ func (ncc *networkClusterController) clearInitialNodeNetworkUnavailableCondition
 }
 
 // newIPAllocatorForNetwork returns an initialized subnet allocator for the
-// subnets / excluded subnets provided in `netInfo`
+// subnets / excluded subnets provided in `netInfo`.
+//
+// A network with ipam.mode External gets an allocator that forwards every
+// allocation to the configured plugin instead of keeping a local bitmap, since
+// the pool may be shared with other clusters and no single cluster can be the
+// authority over it.
 func newIPAllocatorForNetwork(netInfo util.NetInfo) (subnet.Allocator, error) {
+	if netInfo.IPAMMode() == types.IPAMModeExternal {
+		return external.NewAllocator(netInfo, config.ClusterManager.ClusterName)
+	}
+
 	ipAllocator := subnet.NewAllocator()
 
 	subnets := netInfo.Subnets()
