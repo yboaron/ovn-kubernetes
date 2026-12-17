@@ -1301,3 +1301,154 @@ var _ = Describe("NetAttachDefTemplate", func() {
 		Expect(netConf.TransitSubnet).To(Equal("100.91.0.0/16,fd97:0:0:2::/64"))
 	})
 })
+
+var _ = Describe("NetAttachDefTemplate External IPAM", func() {
+	// externalCUDN is the shape OKEP-6831 targets: a primary Layer2 CUDN
+	// whose addresses come from a plugin rather than from OVN-Kubernetes.
+	externalCUDN := func(mutate func(*udnv1.Layer2Config)) *udnv1.ClusterUserDefinedNetwork {
+		layer2 := &udnv1.Layer2Config{
+			Role:    udnv1.NetworkRolePrimary,
+			Subnets: udnv1.DualStackCIDRs{"10.50.0.0/16"},
+			IPAM: &udnv1.IPAMConfig{
+				Mode: udnv1.IPAMExternal,
+				ExternalIPAM: &udnv1.ExternalIPAMConfig{
+					Name:           "atlas-prod",
+					URL:            "https://external-ipam.example.net:9500",
+					TimeoutSeconds: 5,
+				},
+			},
+		}
+		if mutate != nil {
+			mutate(layer2)
+		}
+		return &udnv1.ClusterUserDefinedNetwork{
+			ObjectMeta: metav1.ObjectMeta{Name: "blue"},
+			Spec: udnv1.ClusterUserDefinedNetworkSpec{Network: udnv1.NetworkSpec{
+				Topology: udnv1.NetworkTopologyLayer2,
+				Layer2:   layer2,
+			}},
+		}
+	}
+
+	It("renders ipamMode and externalIPAM, and keeps the subnets", func() {
+		nad, err := RenderNetAttachDefManifest(externalCUDN(nil), "tenant-a")
+		Expect(err).NotTo(HaveOccurred())
+
+		var rendered map[string]interface{}
+		Expect(json.Unmarshal([]byte(nad.Spec.Config), &rendered)).To(Succeed())
+
+		Expect(rendered).To(HaveKeyWithValue("ipamMode", types.IPAMModeExternal))
+		// Subnets must survive: the plugin picks the address, but
+		// OVN-Kubernetes still programs the topology from the subnet.
+		Expect(rendered).To(HaveKeyWithValue("subnets", "10.50.0.0/16"))
+		// External mode must not render a CNI ipam section; the
+		// node-side CNI behaves exactly as it does for Enabled.
+		Expect(rendered).NotTo(HaveKey("ipam"))
+
+		Expect(rendered["externalIPAM"]).To(SatisfyAll(
+			HaveKeyWithValue("name", "atlas-prod"),
+			HaveKeyWithValue("url", "https://external-ipam.example.net:9500"),
+			HaveKeyWithValue("timeoutSeconds", BeNumerically("==", 5)),
+		))
+		// The CA bundle is optional and must be omitted when unset
+		// rather than rendered as an empty value.
+		Expect(rendered["externalIPAM"]).NotTo(HaveKey("caBundle"))
+	})
+
+	It("renders the caBundle when one is configured", func() {
+		cudn := externalCUDN(func(l2 *udnv1.Layer2Config) {
+			l2.IPAM.ExternalIPAM.CABundle = []byte("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n")
+		})
+		nad, err := RenderNetAttachDefManifest(cudn, "tenant-a")
+		Expect(err).NotTo(HaveOccurred())
+
+		var rendered map[string]interface{}
+		Expect(json.Unmarshal([]byte(nad.Spec.Config), &rendered)).To(Succeed())
+		Expect(rendered["externalIPAM"]).To(HaveKey("caBundle"))
+	})
+
+	It("produces a NetInfo that reports the mode and endpoint", func() {
+		nad, err := RenderNetAttachDefManifest(externalCUDN(nil), "tenant-a")
+		Expect(err).NotTo(HaveOccurred())
+		// The template leaves the namespace to the caller that applies
+		// the NAD; ParseNADInfo cross-checks it against netAttachDefName.
+		nad.Namespace = "tenant-a"
+
+		netInfo, err := util.ParseNADInfo(nad)
+		Expect(err).NotTo(HaveOccurred())
+		Expect(netInfo.IPAMMode()).To(Equal(types.IPAMModeExternal))
+		Expect(netInfo.ExternalIPAM()).NotTo(BeNil())
+		Expect(netInfo.ExternalIPAM().URL).To(Equal("https://external-ipam.example.net:9500"))
+		Expect(netInfo.Subnets()).To(HaveLen(1))
+	})
+
+	DescribeTable("rejects an unsupported External configuration",
+		func(obj client.Object, expectedError string) {
+			_, err := RenderNetAttachDefManifest(obj, "tenant-a")
+			Expect(err).To(MatchError(ContainSubstring(expectedError)))
+		},
+		Entry("secondary role",
+			externalCUDN(func(l2 *udnv1.Layer2Config) { l2.Role = udnv1.NetworkRoleSecondary }),
+			"only supported for Primary networks",
+		),
+		Entry("no subnets",
+			externalCUDN(func(l2 *udnv1.Layer2Config) { l2.Subnets = nil }),
+			config.NewSubnetsRequiredError().Error(),
+		),
+		Entry("reservedSubnets",
+			externalCUDN(func(l2 *udnv1.Layer2Config) {
+				l2.ReservedSubnets = []udnv1.CIDR{"10.50.1.0/24"}
+			}),
+			"reservedSubnets is not supported",
+		),
+		Entry("no externalIPAM",
+			externalCUDN(func(l2 *udnv1.Layer2Config) { l2.IPAM.ExternalIPAM = nil }),
+			"requires externalIPAM.url",
+		),
+		Entry("externalIPAM without a URL",
+			externalCUDN(func(l2 *udnv1.Layer2Config) { l2.IPAM.ExternalIPAM.URL = "" }),
+			"requires externalIPAM.url",
+		),
+		Entry("externalIPAM without External mode",
+			externalCUDN(func(l2 *udnv1.Layer2Config) { l2.IPAM.Mode = udnv1.IPAMEnabled }),
+			"externalIPAM is only supported when ipam.mode is",
+		),
+		Entry("External on a localnet network",
+			&udnv1.ClusterUserDefinedNetwork{
+				ObjectMeta: metav1.ObjectMeta{Name: "blue"},
+				Spec: udnv1.ClusterUserDefinedNetworkSpec{Network: udnv1.NetworkSpec{
+					Topology: udnv1.NetworkTopologyLocalnet,
+					Localnet: &udnv1.LocalnetConfig{
+						Role:                udnv1.NetworkRoleSecondary,
+						PhysicalNetworkName: "localnet1",
+						Subnets:             udnv1.DualStackCIDRs{"10.50.0.0/16"},
+						IPAM: &udnv1.IPAMConfig{
+							Mode: udnv1.IPAMExternal,
+							ExternalIPAM: &udnv1.ExternalIPAMConfig{
+								Name: "atlas-prod",
+								URL:  "https://external-ipam.example.net:9500",
+							},
+						},
+					},
+				}},
+			},
+			"only supported for Layer2 topology",
+		),
+	)
+
+	It("allows Persistent lifecycle, which the API permits for External", func() {
+		// The CRD widens the Persistent rule to cover External. The
+		// allocator refuses it for now, but the NAD must still render,
+		// so the gap stays in one place.
+		savedPersistentIPs := config.OVNKubernetesFeature.EnablePersistentIPs
+		config.OVNKubernetesFeature.EnablePersistentIPs = true
+		defer func() { config.OVNKubernetesFeature.EnablePersistentIPs = savedPersistentIPs }()
+
+		cudn := externalCUDN(func(l2 *udnv1.Layer2Config) {
+			l2.IPAM.Lifecycle = udnv1.IPAMLifecyclePersistent
+		})
+		nad, err := RenderNetAttachDefManifest(cudn, "tenant-a")
+		Expect(err).NotTo(HaveOccurred())
+		Expect(nad.Spec.Config).To(ContainSubstring(`"allowPersistentIPs":true`))
+	})
+})

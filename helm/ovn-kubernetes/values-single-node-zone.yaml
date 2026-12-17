@@ -142,6 +142,21 @@ global:
   enableDNSNameResolver: false
   # -- Configure to allow ICMP and ICMPv6 traffic to bypass NetworkPolicy deny rules
   allowICMPNetworkPolicy: false
+  # -- External IPAM (OKEP-6831). Lets a primary Layer2 ClusterUserDefinedNetwork
+  # with `ipam.mode: External` delegate address assignment to a plugin reached
+  # over HTTP. Disabled by default; when disabled, cluster-manager is started
+  # with no External IPAM flags and behaves exactly as before.
+  externalIPAM:
+    # -- Enable the External IPAM code path in cluster-manager
+    enabled: false
+    # -- Identity this cluster presents to the plugin, passed as `--cluster-name`.
+    # Required when enabled. Clusters sharing an IPAM pool must each use a
+    # distinct value, so there is deliberately no default.
+    clusterName: ""
+    # -- Name of a Secret holding the client certificate (`tls.crt`, `tls.key`)
+    # for the plugin, mounted at /etc/ovn-external-ipam. Accepted but unused
+    # until mTLS is implemented. Leave empty to mount nothing.
+    certSecretName: ""
   # -- Whether to disable SNAT of egress traffic in namespaces with external gateways configured via AdminPolicyBasedExternalRoute CRs
   disableSnatMultipleGws: ""
   # -- Controls if forwarding is allowed on OVNK controlled interfaces

@@ -69,6 +69,14 @@ spec:
         - mountPath: /run/ovnkube-config
           name: ovnkube-config
           readOnly: true
+        {{- if and .Values.global.externalIPAM .Values.global.externalIPAM.enabled .Values.global.externalIPAM.certSecretName }}
+        # Client certificate for the external IPAM plugin. Mounted now so
+        # that turning on mTLS later needs no redeploy; the client does not
+        # read it yet.
+        - mountPath: /etc/ovn-external-ipam
+          name: external-ipam-cert
+          readOnly: true
+        {{- end }}
         resources:
           requests:
             cpu: 100m
@@ -196,6 +204,21 @@ spec:
           value: {{ hasKey .Values.global "enableDNSNameResolver" | ternary .Values.global.enableDNSNameResolver false | quote }}
         - name: OVN_ALLOW_ICMP_NETPOL
           value: {{ hasKey .Values.global "allowICMPNetworkPolicy" | ternary .Values.global.allowICMPNetworkPolicy false | quote }}
+        {{- if .Values.global.externalIPAM }}
+        {{- if .Values.global.externalIPAM.enabled }}
+        # External IPAM (OKEP-6831). Only cluster-manager talks to the plugin.
+        - name: OVN_EXTERNAL_IPAM_ENABLE
+          value: "true"
+        # Identity this cluster presents to the plugin. Clusters sharing a
+        # pool must each use a distinct value, so there is no safe default.
+        - name: OVN_CLUSTER_NAME
+          value: {{ required "global.externalIPAM.clusterName is required when global.externalIPAM.enabled is true" .Values.global.externalIPAM.clusterName | quote }}
+        {{- if .Values.global.externalIPAM.certSecretName }}
+        - name: OVN_EXTERNAL_IPAM_CERT_DIR
+          value: /etc/ovn-external-ipam
+        {{- end }}
+        {{- end }}
+        {{- end }}
       # end of container
       volumes:
       # TODO: Need to check why we need this?
@@ -218,5 +241,14 @@ spec:
       - name: ovnkube-config
         configMap:
           name: ovnkube-config
+      {{- if and .Values.global.externalIPAM .Values.global.externalIPAM.enabled .Values.global.externalIPAM.certSecretName }}
+      - name: external-ipam-cert
+        secret:
+          secretName: {{ .Values.global.externalIPAM.certSecretName }}
+          # Optional so a missing Secret never blocks cluster-manager
+          # startup; External IPAM calls fail only when a pod on such a
+          # network actually needs an address.
+          optional: true
+      {{- end }}
       tolerations:
       - operator: "Exists"

@@ -211,6 +211,12 @@ ovn_v6_masquerade_subnet=${OVN_V6_MASQUERADE_SUBNET:-}
 ovn_v4_transit_subnet=${OVN_V4_TRANSIT_SUBNET:-}
 # OVN_V6_TRANSIT_SUBNET - v6 Transit subnet
 ovn_v6_transit_subnet=${OVN_V6_TRANSIT_SUBNET:-}
+# OVN_EXTERNAL_IPAM_ENABLE - enable the External IPAM code path (ipam.mode External)
+ovn_external_ipam_enable=${OVN_EXTERNAL_IPAM_ENABLE:-false}
+# OVN_CLUSTER_NAME - this cluster's identity towards an external IPAM plugin
+ovn_cluster_name=${OVN_CLUSTER_NAME:-}
+# OVN_EXTERNAL_IPAM_CERT_DIR - client certificate directory for an external IPAM plugin
+ovn_external_ipam_cert_dir=${OVN_EXTERNAL_IPAM_CERT_DIR:-}
 #OVN_REMOTE_PROBE_INTERVAL - ovn remote probe interval in ms (default 100000)
 ovn_remote_probe_interval=${OVN_REMOTE_PROBE_INTERVAL:-100000}
 #OVN_MONITOR_ALL - ovn-controller monitor all data in SB DB
@@ -1988,6 +1994,21 @@ ovn-cluster-manager() {
   fi
   echo "ovn_v6_transit_subnet_opt=${ovn_v6_transit_subnet}"
 
+  # External IPAM is off unless explicitly enabled. When off no flags are
+  # passed at all, so cluster-manager behaves exactly as it did before.
+  external_ipam_opts=
+  if [[ ${ovn_external_ipam_enable} == "true" ]]; then
+      if [[ -z ${ovn_cluster_name} ]]; then
+          echo "External IPAM is enabled but no cluster name was set; networks with ipam.mode External will fail to initialize"
+      else
+          external_ipam_opts="--cluster-name=${ovn_cluster_name}"
+      fi
+      if [[ -n ${ovn_external_ipam_cert_dir} ]]; then
+          external_ipam_opts="${external_ipam_opts} --external-ipam-cert-dir=${ovn_external_ipam_cert_dir}"
+      fi
+  fi
+  echo "external_ipam_opts=${external_ipam_opts}"
+
   multicast_enabled_flag=
   if [[ ${ovn_multicast_enable} == "true" ]]; then
       multicast_enabled_flag="--enable-multicast"
@@ -2166,6 +2187,7 @@ ovn-cluster-manager() {
     ${ovn_v6_masquerade_subnet_opt} \
     ${ovn_v4_transit_subnet_opt} \
     ${ovn_v6_transit_subnet_opt} \
+    ${external_ipam_opts} \
     ${network_qos_enabled_flag} \
     ${dynamic_udn_allocation_flag} \
     ${dynamic_udn_grace_period} \

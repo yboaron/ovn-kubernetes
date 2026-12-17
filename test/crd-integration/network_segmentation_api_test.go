@@ -43,6 +43,8 @@ var _ = Describe("Network Segmentation: API validations", func() {
 		Entry("UserDefinedNetwork, layer2", testscenariocudn.Layer2UDNInvalid, SpecTimeout(networkSegmentationSpecTimeout)),
 		Entry("ClusterUserDefinedNetwork, no-overlay, invalid", testscenariocudn.NoOverlayInvalid, SpecTimeout(networkSegmentationSpecTimeout)),
 		Entry("ClusterUserDefinedNetwork, layer3, multi-subnets", testscenariocudn.Layer3InvalidSubnets, SpecTimeout(networkSegmentationSpecTimeout)),
+		Entry("ClusterUserDefinedNetwork, external IPAM", testscenariocudn.ExternalIPAMInvalid, SpecTimeout(networkSegmentationSpecTimeout)),
+		Entry("UserDefinedNetwork, external IPAM", testscenariocudn.ExternalIPAMUDNInvalid, SpecTimeout(networkSegmentationSpecTimeout)),
 	)
 
 	DescribeTable("api-server should reject invalid CRs",
@@ -85,6 +87,7 @@ var _ = Describe("Network Segmentation: API validations", func() {
 		Entry("UserDefinedNetwork, layer2", testscenariocudn.Layer2UDNValid, SpecTimeout(networkSegmentationSpecTimeout)),
 		Entry("ClusterUserDefinedNetwork, no-overlay, valid", testscenariocudn.NoOverlayValid, SpecTimeout(networkSegmentationSpecTimeout)),
 		Entry("ClusterUserDefinedNetwork, layer3, multi-subnets", testscenariocudn.Layer3ValidSubnets, SpecTimeout(networkSegmentationSpecTimeout)),
+		Entry("ClusterUserDefinedNetwork, external IPAM", testscenariocudn.ExternalIPAMValid, SpecTimeout(networkSegmentationSpecTimeout)),
 	)
 
 	DescribeTable("api-server should reject invalid updates",
