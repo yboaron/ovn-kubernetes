@@ -297,13 +297,59 @@ spec:
                           for the network.
                         minProperties: 1
                         properties:
+                          externalIPAM:
+                            description: |-
+                              ExternalIPAM configures the external IPAM plugin endpoint.
+                              Required when mode is `External`, and forbidden otherwise.
+                            properties:
+                              caBundle:
+                                description: |-
+                                  CABundle is a PEM-encoded CA certificate bundle for validating the
+                                  plugin's (server's) TLS certificate. If unset and URL is HTTPS, the
+                                  system trust store is used.
+                                format: byte
+                                type: string
+                              name:
+                                description: |-
+                                  Name is a human-readable identifier for this external IPAM plugin
+                                  instance. Used in logs, events, and status conditions to distinguish
+                                  between different plugin backends.
+                                  Example: "prod-ipam", "infoblox-east", "atlas-ipam"
+                                maxLength: 253
+                                minLength: 1
+                                type: string
+                              timeoutSeconds:
+                                default: 5
+                                description: |-
+                                  TimeoutSeconds is the maximum time to wait for a response from the
+                                  plugin. Defaults to 5 seconds.
+                                format: int32
+                                maximum: 60
+                                minimum: 1
+                                type: integer
+                              url:
+                                description: |-
+                                  URL is the base URL of the external IPAM plugin HTTP endpoint.
+                                  Must be a valid HTTP or HTTPS URL whose host is resolvable and routable
+                                  from the node network namespace: a NodePort, LoadBalancer, Ingress
+                                  hostname, or external DNS name. A *.svc.cluster.local name will NOT
+                                  resolve for this client.
+                                  Example: "https://external-ipam.example.net:9500"
+                                maxLength: 2048
+                                minLength: 1
+                                pattern: ^https?://
+                                type: string
+                            required:
+                            - name
+                            - url
+                            type: object
                           lifecycle:
                             description: |-
                               Lifecycle controls IP addresses management lifecycle.
 
                               The only allowed value is Persistent. When set, the IP addresses assigned by OVN-Kubernetes will be persisted in an
                               `ipamclaims.k8s.cni.cncf.io` object. These IP addresses will be reused by other pods if requested.
-                              Only supported when mode is `Enabled`.
+                              Only supported when mode is `Enabled` or `External`.
                             enum:
                             - Persistent
                             type: string
@@ -321,18 +367,32 @@ spec:
                               `Disabled` is only available for Secondary networks.
                               By disabling IPAM, any Kubernetes features that rely on selecting pods by IP will no longer function
                               (such as network policy, services, etc). Additionally, IP port security will also be disabled for interfaces attached to this network.
+                              `External` delegates IP assignment to an external IPAM plugin reachable over HTTP, described by the
+                              `externalIPAM` field. OVN-Kubernetes does not allocate addresses itself; it asks the plugin for one per
+                              workload and programs the result into the datapath exactly as it does for `Enabled`.
+                              Only supported for Primary Layer2 ClusterUserDefinedNetworks, and the `subnets` field is still required
+                              so OVN-Kubernetes knows the address space to program (gateway IPs, routes, port security, policies).
                               Defaults to `Enabled`.
                             enum:
                             - Enabled
                             - Disabled
                             - DHCP
+                            - External
                             type: string
                         type: object
                         x-kubernetes-validations:
                         - message: lifecycle Persistent is only supported when ipam.mode
-                            is Enabled
+                            is Enabled or External
                           rule: '!has(self.lifecycle) || self.lifecycle != ''Persistent''
-                            || !has(self.mode) || self.mode == ''Enabled'''
+                            || !has(self.mode) || self.mode == ''Enabled'' || self.mode
+                            == ''External'''
+                        - message: External ipam.mode requires externalIPAM configuration
+                          rule: '!has(self.mode) || self.mode != ''External'' || (has(self.externalIPAM)
+                            && has(self.externalIPAM.url))'
+                        - message: externalIPAM must be unset when ipam.mode is not
+                            External
+                          rule: '!has(self.externalIPAM) || (has(self.mode) && self.mode
+                            == ''External'')'
                       joinSubnets:
                         description: |-
                           JoinSubnets are used inside the OVN network topology.
@@ -451,6 +511,15 @@ spec:
                         use Localnet topology instead
                       rule: '!has(self.ipam) || !has(self.ipam.mode) || self.ipam.mode
                         != ''DHCP'''
+                    - message: Subnets are required when ipam.mode is External
+                      rule: '!has(self.ipam) || !has(self.ipam.mode) || self.ipam.mode
+                        != ''External'' || has(self.subnets)'
+                    - message: External ipam.mode is only supported for Primary network
+                      rule: '!has(self.ipam) || !has(self.ipam.mode) || self.ipam.mode
+                        != ''External'' || self.role == ''Primary'''
+                    - message: reservedSubnets is not supported with External ipam.mode
+                      rule: '!has(self.ipam) || !has(self.ipam.mode) || self.ipam.mode
+                        != ''External'' || !has(self.reservedSubnets)'
                     - message: JoinSubnets is only supported for Primary network
                       rule: '!has(self.joinSubnets) || has(self.role) && self.role
                         == ''Primary'''
@@ -698,13 +767,59 @@ spec:
                           is `Enabled`."
                         minProperties: 1
                         properties:
+                          externalIPAM:
+                            description: |-
+                              ExternalIPAM configures the external IPAM plugin endpoint.
+                              Required when mode is `External`, and forbidden otherwise.
+                            properties:
+                              caBundle:
+                                description: |-
+                                  CABundle is a PEM-encoded CA certificate bundle for validating the
+                                  plugin's (server's) TLS certificate. If unset and URL is HTTPS, the
+                                  system trust store is used.
+                                format: byte
+                                type: string
+                              name:
+                                description: |-
+                                  Name is a human-readable identifier for this external IPAM plugin
+                                  instance. Used in logs, events, and status conditions to distinguish
+                                  between different plugin backends.
+                                  Example: "prod-ipam", "infoblox-east", "atlas-ipam"
+                                maxLength: 253
+                                minLength: 1
+                                type: string
+                              timeoutSeconds:
+                                default: 5
+                                description: |-
+                                  TimeoutSeconds is the maximum time to wait for a response from the
+                                  plugin. Defaults to 5 seconds.
+                                format: int32
+                                maximum: 60
+                                minimum: 1
+                                type: integer
+                              url:
+                                description: |-
+                                  URL is the base URL of the external IPAM plugin HTTP endpoint.
+                                  Must be a valid HTTP or HTTPS URL whose host is resolvable and routable
+                                  from the node network namespace: a NodePort, LoadBalancer, Ingress
+                                  hostname, or external DNS name. A *.svc.cluster.local name will NOT
+                                  resolve for this client.
+                                  Example: "https://external-ipam.example.net:9500"
+                                maxLength: 2048
+                                minLength: 1
+                                pattern: ^https?://
+                                type: string
+                            required:
+                            - name
+                            - url
+                            type: object
                           lifecycle:
                             description: |-
                               Lifecycle controls IP addresses management lifecycle.
 
                               The only allowed value is Persistent. When set, the IP addresses assigned by OVN-Kubernetes will be persisted in an
                               `ipamclaims.k8s.cni.cncf.io` object. These IP addresses will be reused by other pods if requested.
-                              Only supported when mode is `Enabled`.
+                              Only supported when mode is `Enabled` or `External`.
                             enum:
                             - Persistent
                             type: string
@@ -722,18 +837,32 @@ spec:
                               `Disabled` is only available for Secondary networks.
                               By disabling IPAM, any Kubernetes features that rely on selecting pods by IP will no longer function
                               (such as network policy, services, etc). Additionally, IP port security will also be disabled for interfaces attached to this network.
+                              `External` delegates IP assignment to an external IPAM plugin reachable over HTTP, described by the
+                              `externalIPAM` field. OVN-Kubernetes does not allocate addresses itself; it asks the plugin for one per
+                              workload and programs the result into the datapath exactly as it does for `Enabled`.
+                              Only supported for Primary Layer2 ClusterUserDefinedNetworks, and the `subnets` field is still required
+                              so OVN-Kubernetes knows the address space to program (gateway IPs, routes, port security, policies).
                               Defaults to `Enabled`.
                             enum:
                             - Enabled
                             - Disabled
                             - DHCP
+                            - External
                             type: string
                         type: object
                         x-kubernetes-validations:
                         - message: lifecycle Persistent is only supported when ipam.mode
-                            is Enabled
+                            is Enabled or External
                           rule: '!has(self.lifecycle) || self.lifecycle != ''Persistent''
-                            || !has(self.mode) || self.mode == ''Enabled'''
+                            || !has(self.mode) || self.mode == ''Enabled'' || self.mode
+                            == ''External'''
+                        - message: External ipam.mode requires externalIPAM configuration
+                          rule: '!has(self.mode) || self.mode != ''External'' || (has(self.externalIPAM)
+                            && has(self.externalIPAM.url))'
+                        - message: externalIPAM must be unset when ipam.mode is not
+                            External
+                          rule: '!has(self.externalIPAM) || (has(self.mode) && self.mode
+                            == ''External'')'
                       macSecurity:
                         description: macSecurity configures MAC spoof protection on
                           the network's logical switch ports.
@@ -879,6 +1008,9 @@ spec:
                       rule: '!has(self.macSecurity) || self.macSecurity.mode != ''Disabled''
                         || (has(self.ipam) && has(self.ipam.mode) && self.ipam.mode
                         == ''Disabled'')'
+                    - message: External ipam.mode is only supported for Layer2 topology
+                      rule: '!has(self.ipam) || !has(self.ipam.mode) || self.ipam.mode
+                        != ''External'''
                   noOverlay:
                     description: |-
                       NoOverlay contains configuration for no-overlay mode.

@@ -26,6 +26,14 @@ type UserDefinedNetwork struct {
 }
 
 // UserDefinedNetworkSpec defines the desired state of UserDefinedNetworkSpec.
+//
+// Layer2Config is shared with ClusterUserDefinedNetwork, so External ipam.mode
+// has to be rejected here rather than on the shared type: External is a
+// cluster-scoped decision (it points at one backend pool shared across
+// clusters), and a namespace tenant must not be able to opt their own UDN into
+// it.
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.layer2) || !has(self.layer2.ipam) || !has(self.layer2.ipam.mode) || self.layer2.ipam.mode != 'External'", message="External ipam.mode is only supported on ClusterUserDefinedNetwork"
 // +union
 type UserDefinedNetworkSpec struct {
 	// Topology describes network configuration.

@@ -98,9 +98,29 @@ var schemaYAML = typed.YAMLObject(`types:
       type:
         scalar: string
       default: ""
+- name: com.github.ovn-kubernetes.ovn-kubernetes.go-controller.pkg.crd.userdefinednetwork.v1.ExternalIPAMConfig
+  map:
+    fields:
+    - name: caBundle
+      type:
+        scalar: string
+    - name: name
+      type:
+        scalar: string
+      default: ""
+    - name: timeoutSeconds
+      type:
+        scalar: numeric
+    - name: url
+      type:
+        scalar: string
+      default: ""
 - name: com.github.ovn-kubernetes.ovn-kubernetes.go-controller.pkg.crd.userdefinednetwork.v1.IPAMConfig
   map:
     fields:
+    - name: externalIPAM
+      type:
+        namedType: com.github.ovn-kubernetes.ovn-kubernetes.go-controller.pkg.crd.userdefinednetwork.v1.ExternalIPAMConfig
     - name: lifecycle
       type:
         scalar: string

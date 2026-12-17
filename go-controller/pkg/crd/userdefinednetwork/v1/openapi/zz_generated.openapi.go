@@ -33,6 +33,7 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1.ClusterUserDefinedNetworkSpec{}.OpenAPIModelName():             schema_pkg_crd_userdefinednetwork_v1_ClusterUserDefinedNetworkSpec(ref),
 		v1.ClusterUserDefinedNetworkStatus{}.OpenAPIModelName():           schema_pkg_crd_userdefinednetwork_v1_ClusterUserDefinedNetworkStatus(ref),
 		v1.EVPNConfig{}.OpenAPIModelName():                                schema_pkg_crd_userdefinednetwork_v1_EVPNConfig(ref),
+		v1.ExternalIPAMConfig{}.OpenAPIModelName():                        schema_pkg_crd_userdefinednetwork_v1_ExternalIPAMConfig(ref),
 		v1.IPAMConfig{}.OpenAPIModelName():                                schema_pkg_crd_userdefinednetwork_v1_IPAMConfig(ref),
 		v1.Layer2Config{}.OpenAPIModelName():                              schema_pkg_crd_userdefinednetwork_v1_Layer2Config(ref),
 		v1.Layer3Config{}.OpenAPIModelName():                              schema_pkg_crd_userdefinednetwork_v1_Layer3Config(ref),
@@ -540,29 +541,82 @@ func schema_pkg_crd_userdefinednetwork_v1_EVPNConfig(ref common.ReferenceCallbac
 	}
 }
 
+func schema_pkg_crd_userdefinednetwork_v1_ExternalIPAMConfig(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "ExternalIPAMConfig defines the connection parameters for an external IPAM service. It is a connection descriptor only: where the plugin is (url), how to verify it (caBundle) and how long to wait (timeoutSeconds). The client credential is deliberately not here, because this config is replicated identically to every cluster sharing the network and a credential placed here would give every cluster the same identity; it comes from the per-cluster --external-ipam-cert-dir instead.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"name": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Name is a human-readable identifier for this external IPAM plugin instance. Used in logs, events, and status conditions to distinguish between different plugin backends. Example: \"prod-ipam\", \"infoblox-east\", \"atlas-ipam\"",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"url": {
+						SchemaProps: spec.SchemaProps{
+							Description: "URL is the base URL of the external IPAM plugin HTTP endpoint. Must be a valid HTTP or HTTPS URL whose host is resolvable and routable from the node network namespace: a NodePort, LoadBalancer, Ingress hostname, or external DNS name. A *.svc.cluster.local name will NOT resolve for this client. Example: \"https://external-ipam.example.net:9500\"",
+							Default:     "",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"caBundle": {
+						SchemaProps: spec.SchemaProps{
+							Description: "CABundle is a PEM-encoded CA certificate bundle for validating the plugin's (server's) TLS certificate. If unset and URL is HTTPS, the system trust store is used.",
+							Type:        []string{"string"},
+							Format:      "byte",
+						},
+					},
+					"timeoutSeconds": {
+						SchemaProps: spec.SchemaProps{
+							Description: "TimeoutSeconds is the maximum time to wait for a response from the plugin. Defaults to 5 seconds.",
+							Type:        []string{"integer"},
+							Format:      "int32",
+						},
+					},
+				},
+				Required: []string{"name", "url"},
+			},
+		},
+	}
+}
+
 func schema_pkg_crd_userdefinednetwork_v1_IPAMConfig(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Type: []string{"object"},
+				Description: "The mode/externalIPAM coupling rules live here rather than on Layer2Config so they hold for every topology that embeds IPAMConfig: a stray externalIPAM on a Localnet or Secondary network is rejected even though External mode itself is only reachable on a primary Layer2 CUDN (enforced by Layer2Config and the UDN spec rules).",
+				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"mode": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Mode controls how much of the IP configuration will be managed by OVN. `Enabled` means OVN-Kubernetes will apply IP configuration to the SDN infrastructure and it will also assign IPs from the selected subnet to the individual pods. `DHCP` delegates IP assignment to a DHCP server reachable on the physical network; OVN-Kubernetes does not allocate addresses. Lease acquisition depends on the workload type: regular pods use the DHCP CNI plugin on the node, while KubeVirt virtual machines run a DHCP client inside the guest OS. Only supported for Localnet Secondary networks, and currently only for IPv4. `Disabled` means OVN-Kubernetes will only assign MAC addresses and provide layer 2 communication, letting users configure IP addresses for the pods. `Disabled` is only available for Secondary networks. By disabling IPAM, any Kubernetes features that rely on selecting pods by IP will no longer function (such as network policy, services, etc). Additionally, IP port security will also be disabled for interfaces attached to this network. Defaults to `Enabled`.",
+							Description: "Mode controls how much of the IP configuration will be managed by OVN. `Enabled` means OVN-Kubernetes will apply IP configuration to the SDN infrastructure and it will also assign IPs from the selected subnet to the individual pods. `DHCP` delegates IP assignment to a DHCP server reachable on the physical network; OVN-Kubernetes does not allocate addresses. Lease acquisition depends on the workload type: regular pods use the DHCP CNI plugin on the node, while KubeVirt virtual machines run a DHCP client inside the guest OS. Only supported for Localnet Secondary networks, and currently only for IPv4. `Disabled` means OVN-Kubernetes will only assign MAC addresses and provide layer 2 communication, letting users configure IP addresses for the pods. `Disabled` is only available for Secondary networks. By disabling IPAM, any Kubernetes features that rely on selecting pods by IP will no longer function (such as network policy, services, etc). Additionally, IP port security will also be disabled for interfaces attached to this network. `External` delegates IP assignment to an external IPAM plugin reachable over HTTP, described by the `externalIPAM` field. OVN-Kubernetes does not allocate addresses itself; it asks the plugin for one per workload and programs the result into the datapath exactly as it does for `Enabled`. Only supported for Primary Layer2 ClusterUserDefinedNetworks, and the `subnets` field is still required so OVN-Kubernetes knows the address space to program (gateway IPs, routes, port security, policies). Defaults to `Enabled`.",
 							Type:        []string{"string"},
 							Format:      "",
 						},
 					},
 					"lifecycle": {
 						SchemaProps: spec.SchemaProps{
-							Description: "Lifecycle controls IP addresses management lifecycle.\n\nThe only allowed value is Persistent. When set, the IP addresses assigned by OVN-Kubernetes will be persisted in an `ipamclaims.k8s.cni.cncf.io` object. These IP addresses will be reused by other pods if requested. Only supported when mode is `Enabled`.",
+							Description: "Lifecycle controls IP addresses management lifecycle.\n\nThe only allowed value is Persistent. When set, the IP addresses assigned by OVN-Kubernetes will be persisted in an `ipamclaims.k8s.cni.cncf.io` object. These IP addresses will be reused by other pods if requested. Only supported when mode is `Enabled` or `External`.",
 							Type:        []string{"string"},
 							Format:      "",
+						},
+					},
+					"externalIPAM": {
+						SchemaProps: spec.SchemaProps{
+							Description: "ExternalIPAM configures the external IPAM plugin endpoint. Required when mode is `External`, and forbidden otherwise.",
+							Ref:         ref(v1.ExternalIPAMConfig{}.OpenAPIModelName()),
 						},
 					},
 				},
 			},
 		},
+		Dependencies: []string{
+			v1.ExternalIPAMConfig{}.OpenAPIModelName()},
 	}
 }
 
@@ -1096,7 +1150,7 @@ func schema_pkg_crd_userdefinednetwork_v1_UserDefinedNetworkSpec(ref common.Refe
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "UserDefinedNetworkSpec defines the desired state of UserDefinedNetworkSpec.",
+				Description: "UserDefinedNetworkSpec defines the desired state of UserDefinedNetworkSpec.\n\nLayer2Config is shared with ClusterUserDefinedNetwork, so External ipam.mode has to be rejected here rather than on the shared type: External is a cluster-scoped decision (it points at one backend pool shared across clusters), and a namespace tenant must not be able to opt their own UDN into it.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"topology": {

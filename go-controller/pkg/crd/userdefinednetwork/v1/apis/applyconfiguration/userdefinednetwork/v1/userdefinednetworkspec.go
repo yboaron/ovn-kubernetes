@@ -13,6 +13,12 @@ import (
 // with apply.
 //
 // UserDefinedNetworkSpec defines the desired state of UserDefinedNetworkSpec.
+//
+// Layer2Config is shared with ClusterUserDefinedNetwork, so External ipam.mode
+// has to be rejected here rather than on the shared type: External is a
+// cluster-scoped decision (it points at one backend pool shared across
+// clusters), and a namespace tenant must not be able to opt their own UDN into
+// it.
 type UserDefinedNetworkSpecApplyConfiguration struct {
 	// Topology describes network configuration.
 	//

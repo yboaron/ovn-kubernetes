@@ -105,6 +105,9 @@ type Layer3Subnet struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.ipam) || !has(self.ipam.mode) || self.ipam.mode != 'Disabled' || !has(self.subnets)", message="Subnets must be unset when ipam.mode is Disabled"
 // +kubebuilder:validation:XValidation:rule="!has(self.ipam) || !has(self.ipam.mode) || self.ipam.mode != 'Disabled' || self.role == 'Secondary'", message="Disabled ipam.mode is only supported for Secondary network"
 // +kubebuilder:validation:XValidation:rule="!has(self.ipam) || !has(self.ipam.mode) || self.ipam.mode != 'DHCP'", message="DHCP ipam.mode is not supported for Layer2 topology, use Localnet topology instead"
+// +kubebuilder:validation:XValidation:rule="!has(self.ipam) || !has(self.ipam.mode) || self.ipam.mode != 'External' || has(self.subnets)", message="Subnets are required when ipam.mode is External"
+// +kubebuilder:validation:XValidation:rule="!has(self.ipam) || !has(self.ipam.mode) || self.ipam.mode != 'External' || self.role == 'Primary'", message="External ipam.mode is only supported for Primary network"
+// +kubebuilder:validation:XValidation:rule="!has(self.ipam) || !has(self.ipam.mode) || self.ipam.mode != 'External' || !has(self.reservedSubnets)", message="reservedSubnets is not supported with External ipam.mode"
 // +kubebuilder:validation:XValidation:rule="!has(self.joinSubnets) || has(self.role) && self.role == 'Primary'", message="JoinSubnets is only supported for Primary network"
 // +kubebuilder:validation:XValidation:rule="!has(self.subnets) || !has(self.mtu) || !self.subnets.exists_one(i, isCIDR(i) && cidr(i).ip().family() == 6) || self.mtu >= 1280", message="MTU should be greater than or equal to 1280 when IPv6 subnet is used"
 // +kubebuilder:validation:XValidation:rule="!has(self.defaultGatewayIPs) || has(self.role) && self.role == 'Primary'", message="defaultGatewayIPs is only supported for Primary network"
@@ -209,7 +212,15 @@ type Layer2Config struct {
 	MACSecurity *MACSecurityConfig `json:"macSecurity,omitempty"`
 }
 
-// +kubebuilder:validation:XValidation:rule="!has(self.lifecycle) || self.lifecycle != 'Persistent' || !has(self.mode) || self.mode == 'Enabled'", message="lifecycle Persistent is only supported when ipam.mode is Enabled"
+// The mode/externalIPAM coupling rules live here rather than on Layer2Config so
+// they hold for every topology that embeds IPAMConfig: a stray externalIPAM on a
+// Localnet or Secondary network is rejected even though External mode itself is
+// only reachable on a primary Layer2 CUDN (enforced by Layer2Config and the UDN
+// spec rules).
+//
+// +kubebuilder:validation:XValidation:rule="!has(self.lifecycle) || self.lifecycle != 'Persistent' || !has(self.mode) || self.mode == 'Enabled' || self.mode == 'External'", message="lifecycle Persistent is only supported when ipam.mode is Enabled or External"
+// +kubebuilder:validation:XValidation:rule="!has(self.mode) || self.mode != 'External' || (has(self.externalIPAM) && has(self.externalIPAM.url))", message="External ipam.mode requires externalIPAM configuration"
+// +kubebuilder:validation:XValidation:rule="!has(self.externalIPAM) || (has(self.mode) && self.mode == 'External')", message="externalIPAM must be unset when ipam.mode is not External"
 // +kubebuilder:validation:MinProperties=1
 type IPAMConfig struct {
 	// Mode controls how much of the IP configuration will be managed by OVN.
@@ -224,6 +235,11 @@ type IPAMConfig struct {
 	// `Disabled` is only available for Secondary networks.
 	// By disabling IPAM, any Kubernetes features that rely on selecting pods by IP will no longer function
 	// (such as network policy, services, etc). Additionally, IP port security will also be disabled for interfaces attached to this network.
+	// `External` delegates IP assignment to an external IPAM plugin reachable over HTTP, described by the
+	// `externalIPAM` field. OVN-Kubernetes does not allocate addresses itself; it asks the plugin for one per
+	// workload and programs the result into the datapath exactly as it does for `Enabled`.
+	// Only supported for Primary Layer2 ClusterUserDefinedNetworks, and the `subnets` field is still required
+	// so OVN-Kubernetes knows the address space to program (gateway IPs, routes, port security, policies).
 	// Defaults to `Enabled`.
 	// +optional
 	Mode IPAMMode `json:"mode,omitempty"`
@@ -232,19 +248,76 @@ type IPAMConfig struct {
 	//
 	// The only allowed value is Persistent. When set, the IP addresses assigned by OVN-Kubernetes will be persisted in an
 	// `ipamclaims.k8s.cni.cncf.io` object. These IP addresses will be reused by other pods if requested.
-	// Only supported when mode is `Enabled`.
+	// Only supported when mode is `Enabled` or `External`.
 	//
 	// +optional
 	Lifecycle NetworkIPAMLifecycle `json:"lifecycle,omitempty"`
+
+	// ExternalIPAM configures the external IPAM plugin endpoint.
+	// Required when mode is `External`, and forbidden otherwise.
+	//
+	// +optional
+	ExternalIPAM *ExternalIPAMConfig `json:"externalIPAM,omitempty"`
 }
 
-// +kubebuilder:validation:Enum=Enabled;Disabled;DHCP
+// ExternalIPAMConfig defines the connection parameters for an external IPAM
+// service. It is a connection descriptor only: where the plugin is (url), how
+// to verify it (caBundle) and how long to wait (timeoutSeconds). The client
+// credential is deliberately not here, because this config is replicated
+// identically to every cluster sharing the network and a credential placed here
+// would give every cluster the same identity; it comes from the per-cluster
+// --external-ipam-cert-dir instead.
+type ExternalIPAMConfig struct {
+	// Name is a human-readable identifier for this external IPAM plugin
+	// instance. Used in logs, events, and status conditions to distinguish
+	// between different plugin backends.
+	// Example: "prod-ipam", "infoblox-east", "atlas-ipam"
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +required
+	Name string `json:"name"`
+
+	// URL is the base URL of the external IPAM plugin HTTP endpoint.
+	// Must be a valid HTTP or HTTPS URL whose host is resolvable and routable
+	// from the node network namespace: a NodePort, LoadBalancer, Ingress
+	// hostname, or external DNS name. A *.svc.cluster.local name will NOT
+	// resolve for this client.
+	// Example: "https://external-ipam.example.net:9500"
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:Pattern=`^https?://`
+	// +required
+	URL string `json:"url"`
+
+	// CABundle is a PEM-encoded CA certificate bundle for validating the
+	// plugin's (server's) TLS certificate. If unset and URL is HTTPS, the
+	// system trust store is used.
+	//
+	// +optional
+	CABundle []byte `json:"caBundle,omitempty"`
+
+	// TimeoutSeconds is the maximum time to wait for a response from the
+	// plugin. Defaults to 5 seconds.
+	//
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=60
+	// +kubebuilder:default=5
+	// +optional
+	TimeoutSeconds int32 `json:"timeoutSeconds,omitempty"`
+}
+
+// +kubebuilder:validation:Enum=Enabled;Disabled;DHCP;External
 type IPAMMode string
 
 const (
 	IPAMEnabled  IPAMMode = "Enabled"
 	IPAMDisabled IPAMMode = "Disabled"
 	IPAMDHCP     IPAMMode = "DHCP"
+	IPAMExternal IPAMMode = "External"
 )
 
 type NetworkRole string

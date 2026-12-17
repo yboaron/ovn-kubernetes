@@ -39,6 +39,11 @@ func (in EVPNConfig) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in ExternalIPAMConfig) OpenAPIModelName() string {
+	return "com.github.ovn-kubernetes.ovn-kubernetes.go-controller.pkg.crd.userdefinednetwork.v1.ExternalIPAMConfig"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in IPAMConfig) OpenAPIModelName() string {
 	return "com.github.ovn-kubernetes.ovn-kubernetes.go-controller.pkg.crd.userdefinednetwork.v1.IPAMConfig"
 }

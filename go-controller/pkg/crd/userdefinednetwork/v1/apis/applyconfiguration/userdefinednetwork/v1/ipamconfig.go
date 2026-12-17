@@ -11,6 +11,12 @@ import (
 
 // IPAMConfigApplyConfiguration represents a declarative configuration of the IPAMConfig type for use
 // with apply.
+//
+// The mode/externalIPAM coupling rules live here rather than on Layer2Config so
+// they hold for every topology that embeds IPAMConfig: a stray externalIPAM on a
+// Localnet or Secondary network is rejected even though External mode itself is
+// only reachable on a primary Layer2 CUDN (enforced by Layer2Config and the UDN
+// spec rules).
 type IPAMConfigApplyConfiguration struct {
 	// Mode controls how much of the IP configuration will be managed by OVN.
 	// `Enabled` means OVN-Kubernetes will apply IP configuration to the SDN infrastructure and it will also assign IPs
@@ -24,14 +30,22 @@ type IPAMConfigApplyConfiguration struct {
 	// `Disabled` is only available for Secondary networks.
 	// By disabling IPAM, any Kubernetes features that rely on selecting pods by IP will no longer function
 	// (such as network policy, services, etc). Additionally, IP port security will also be disabled for interfaces attached to this network.
+	// `External` delegates IP assignment to an external IPAM plugin reachable over HTTP, described by the
+	// `externalIPAM` field. OVN-Kubernetes does not allocate addresses itself; it asks the plugin for one per
+	// workload and programs the result into the datapath exactly as it does for `Enabled`.
+	// Only supported for Primary Layer2 ClusterUserDefinedNetworks, and the `subnets` field is still required
+	// so OVN-Kubernetes knows the address space to program (gateway IPs, routes, port security, policies).
 	// Defaults to `Enabled`.
 	Mode *userdefinednetworkv1.IPAMMode `json:"mode,omitempty"`
 	// Lifecycle controls IP addresses management lifecycle.
 	//
 	// The only allowed value is Persistent. When set, the IP addresses assigned by OVN-Kubernetes will be persisted in an
 	// `ipamclaims.k8s.cni.cncf.io` object. These IP addresses will be reused by other pods if requested.
-	// Only supported when mode is `Enabled`.
+	// Only supported when mode is `Enabled` or `External`.
 	Lifecycle *userdefinednetworkv1.NetworkIPAMLifecycle `json:"lifecycle,omitempty"`
+	// ExternalIPAM configures the external IPAM plugin endpoint.
+	// Required when mode is `External`, and forbidden otherwise.
+	ExternalIPAM *ExternalIPAMConfigApplyConfiguration `json:"externalIPAM,omitempty"`
 }
 
 // IPAMConfigApplyConfiguration constructs a declarative configuration of the IPAMConfig type for use with
@@ -53,5 +67,13 @@ func (b *IPAMConfigApplyConfiguration) WithMode(value userdefinednetworkv1.IPAMM
 // If called multiple times, the Lifecycle field is set to the value of the last call.
 func (b *IPAMConfigApplyConfiguration) WithLifecycle(value userdefinednetworkv1.NetworkIPAMLifecycle) *IPAMConfigApplyConfiguration {
 	b.Lifecycle = &value
+	return b
+}
+
+// WithExternalIPAM sets the ExternalIPAM field in the declarative configuration to the given value
+// and returns the receiver, so that objects can be built by chaining "With" function invocations.
+// If called multiple times, the ExternalIPAM field is set to the value of the last call.
+func (b *IPAMConfigApplyConfiguration) WithExternalIPAM(value *ExternalIPAMConfigApplyConfiguration) *IPAMConfigApplyConfiguration {
+	b.ExternalIPAM = value
 	return b
 }
