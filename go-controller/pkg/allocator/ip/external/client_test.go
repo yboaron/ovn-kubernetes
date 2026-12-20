@@ -128,6 +128,63 @@ func TestClientPathsUseVersionPrefix(t *testing.T) {
 	}
 }
 
+func TestNetworkLabel(t *testing.T) {
+	tests := []struct {
+		in, want string
+	}{
+		// CUDN network names carry the "cluster_udn_" internal prefix,
+		// which the contract's RFC 1123 pattern rejects.
+		{"cluster_udn_blue-db", "cluster-udn-blue-db"},
+		{"blue", "blue"},
+		{"Cluster_UDN_X", "cluster-udn-x"},
+		{"_leading_", "leading"},
+		{"a..b", "a--b"},
+		{"Upper-Case", "upper-case"},
+	}
+	for _, tt := range tests {
+		if got := networkLabel(tt.in); got != tt.want {
+			t.Errorf("networkLabel(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestNetworkNamesAreSanitizedOnTheWire(t *testing.T) {
+	fake := newFakeServer(t)
+	client := newTestClient(t, fake.URL)
+	ctx := context.Background()
+
+	// The internal network name is not an RFC 1123 label; every wire path
+	// must carry the sanitized label instead, or a conforming plugin
+	// rejects the request with 400.
+	const internal = "cluster_udn_blue-db"
+	const label = "cluster-udn-blue-db"
+
+	if err := client.RegisterNetwork(ctx, internal, RegisterRequest{Subnets: []string{"10.50.0.0/16"}}); err != nil {
+		t.Fatalf("RegisterNetwork: %v", err)
+	}
+	if _, _, err := client.Allocate(ctx, internal, AllocateRequest{WorkloadID: "ns/pod/uid"}); err != nil {
+		t.Fatalf("Allocate: %v", err)
+	}
+	if err := client.Release(ctx, internal, "ns/pod/uid"); err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+
+	want := []string{
+		"PUT /v1/networks/" + label + "/clusters/cluster-a",
+		"POST /v1/networks/" + label + "/clusters/cluster-a/allocations",
+		"DELETE /v1/networks/" + label + "/clusters/cluster-a/allocations/ns/pod/uid",
+	}
+	got := fake.recordedRequests()
+	if len(got) != len(want) {
+		t.Fatalf("expected %d requests, got %v", len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("request %d: got %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
 func TestRegisterIsIdempotentAndConflictsOnMismatch(t *testing.T) {
 	fake := newFakeServer(t)
 	client := newTestClient(t, fake.URL)

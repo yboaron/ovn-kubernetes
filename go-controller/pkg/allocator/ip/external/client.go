@@ -166,8 +166,28 @@ func (c *Client) path(elems ...string) string {
 	return c.baseURL + "/" + strings.Join(escaped, "/")
 }
 
+// networkLabel converts an OVN-K internal network name into the RFC 1123
+// label the contract requires for the {network} path parameter
+// (^[a-z0-9]([-a-z0-9]*[a-z0-9])?$), e.g. "cluster_udn_blue-db" becomes
+// "cluster-udn-blue-db". The mapping is deterministic, so every cluster
+// sharing a network derives the same pool key; the plugin only ever sees
+// the label. Callers keep passing the internal name, so in-process name
+// comparisons against NetInfo are unaffected.
+func networkLabel(name string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(name) {
+		switch {
+		case (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9'):
+			b.WriteRune(r)
+		default:
+			b.WriteRune('-')
+		}
+	}
+	return strings.Trim(b.String(), "-")
+}
+
 func (c *Client) networkPath(network string) string {
-	return c.path("networks", network, "clusters", c.cluster)
+	return c.path("networks", networkLabel(network), "clusters", c.cluster)
 }
 
 func (c *Client) allocationsPath(network string) string {
