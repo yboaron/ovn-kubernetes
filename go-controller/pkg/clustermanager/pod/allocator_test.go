@@ -1419,3 +1419,145 @@ func TestPodAllocatorClaimScope(t *testing.T) {
 		}
 	}
 }
+
+// TestLiveAllocationOwners covers the set the external-IPAM restart reconcile
+// releases against. Under-reporting an owner here costs a running pod its
+// address, so the cases that matter most are the ones where a pod must be
+// counted despite looking inactive.
+func TestLiveAllocationOwners(t *testing.T) {
+	const nadKey = "namespace/nad"
+
+	type podSpec struct {
+		name        string
+		uid         string
+		scheduled   bool
+		hostNetwork bool
+		completed   bool
+		noNetwork   bool
+	}
+
+	for _, tc := range []struct {
+		name       string
+		pods       []podSpec
+		wantOwners []string
+	}{
+		{
+			name:       "a scheduled pod on the network is live",
+			pods:       []podSpec{{name: "a", uid: "uid-a", scheduled: true}},
+			wantOwners: []string{nadKey + "/uid-a"},
+		},
+		{
+			name: "unscheduled, host-network and completed pods hold nothing",
+			pods: []podSpec{
+				{name: "a", uid: "uid-a", scheduled: false},
+				{name: "b", uid: "uid-b", scheduled: true, hostNetwork: true},
+				{name: "c", uid: "uid-c", scheduled: true, completed: true},
+			},
+			wantOwners: nil,
+		},
+		{
+			name: "every live pod contributes, and only live ones",
+			pods: []podSpec{
+				{name: "a", uid: "uid-a", scheduled: true},
+				{name: "b", uid: "uid-b", scheduled: true},
+				{name: "c", uid: "uid-c", scheduled: true, completed: true},
+			},
+			wantOwners: []string{nadKey + "/uid-a", nadKey + "/uid-b"},
+		},
+		{
+			name:       "a pod not attached to this network is skipped",
+			pods:       []podSpec{{name: "a", uid: "uid-a", scheduled: true, noNetwork: true}},
+			wantOwners: nil,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := gomega.NewWithT(t)
+			g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+			config.IPv4Mode = true
+			config.OVNKubernetesFeature.EnableMultiNetwork = true
+
+			netInfo, err := util.NewNetInfo(&ovncnitypes.NetConf{
+				NetConf:  cnitypes.NetConf{Name: "network"},
+				Topology: types.Layer2Topology,
+				Subnets:  "10.0.0.0/24",
+			})
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			mutable := util.NewMutableNetInfo(netInfo)
+			mutable.AddNADs(nadKey)
+			netInfo = mutable
+
+			a := &PodAllocator{
+				netInfo: netInfo,
+				networkManager: &networkmanager.FakeNetworkManager{
+					NADNetworks: map[string]util.NetInfo{nadKey: netInfo},
+				},
+			}
+
+			var pods []*corev1.Pod
+			for _, spec := range tc.pods {
+				fixture := testPod{
+					scheduled:   spec.scheduled,
+					hostNetwork: spec.hostNetwork,
+					completed:   spec.completed,
+				}
+				if !spec.noNetwork {
+					fixture.network = &nadapi.NetworkSelectionElement{Name: "nad", Namespace: "namespace"}
+				}
+				p := fixture.getPod(t)
+				p.Name = spec.name
+				p.UID = apitypes.UID(spec.uid)
+				pods = append(pods, p)
+			}
+
+			owners, err := a.LiveAllocationOwners(pods)
+			g.Expect(err).NotTo(gomega.HaveOccurred())
+			g.Expect(owners.UnsortedList()).To(gomega.ConsistOf(toAny(tc.wantOwners)...))
+		})
+	}
+}
+
+func toAny(in []string) []interface{} {
+	out := make([]interface{}, 0, len(in))
+	for _, s := range in {
+		out = append(out, s)
+	}
+	return out
+}
+
+// TestLiveAllocationOwnersFailsClosed asserts the reconcile gets no set at all
+// rather than a partial one: releasing against a set that is merely incomplete
+// would take addresses from running pods.
+func TestLiveAllocationOwnersFailsClosed(t *testing.T) {
+	g := gomega.NewWithT(t)
+	g.Expect(config.PrepareTestConfig()).To(gomega.Succeed())
+	config.IPv4Mode = true
+	config.OVNKubernetesFeature.EnableMultiNetwork = true
+
+	netInfo, err := util.NewNetInfo(&ovncnitypes.NetConf{
+		NetConf:  cnitypes.NetConf{Name: "network"},
+		Topology: types.Layer2Topology,
+		Subnets:  "10.0.0.0/24",
+		Role:     types.NetworkRolePrimary,
+	})
+	g.Expect(err).NotTo(gomega.HaveOccurred())
+	mutable := util.NewMutableNetInfo(netInfo)
+	mutable.AddNADs("namespace/nad")
+	netInfo = mutable
+
+	// The pod's namespace cannot be read, so which network it is on -- and
+	// therefore which owner it holds -- is unknowable.
+	a := &PodAllocator{
+		netInfo: netInfo,
+		networkManager: &networkmanager.FakeNetworkManager{
+			NotFoundNamespaces: sets.New("namespace"),
+		},
+	}
+
+	p := testPod{scheduled: true, network: &nadapi.NetworkSelectionElement{
+		Name: "nad", Namespace: "namespace",
+	}}.getPod(t)
+
+	owners, err := a.LiveAllocationOwners([]*corev1.Pod{p})
+	g.Expect(err).To(gomega.HaveOccurred())
+	g.Expect(owners).To(gomega.BeNil(), "a failed build must yield no set, not a partial one")
+}

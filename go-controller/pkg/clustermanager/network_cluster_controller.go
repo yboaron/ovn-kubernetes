@@ -434,25 +434,9 @@ func (ncc *networkClusterController) init(ctx context.Context) error {
 			if err := externalAllocator.Register(ctx); err != nil {
 				return err
 			}
-			// TODO(OKEP-6831): run the restart reconcile here, once the
-			// set of live workload IDs can be built reliably.
-			//
-			// Pods deleted while cluster-manager was down leave
-			// allocations behind, and unlike Enabled mode there is no
-			// local bitmap whose absence would reveal them -- the
-			// plugin is the only record. external.Allocator.
-			// ReleaseOrphans walks the plugin's listing and releases
-			// anything not in a live set, but building that set means
-			// reproducing the pod-to-NAD mapping that
-			// pod.PodAllocator.Sync already does internally, and a set
-			// that is merely incomplete would release addresses from
-			// under running pods. Wiring it to that sync is the next
-			// step.
-			//
-			// A plain restart does not leak in the meantime:
-			// allocations are keyed by workload_id, so re-asserting an
-			// existing pod's address is idempotent. Only pods deleted
-			// during the outage are affected.
+			// The restart reconcile that pairs with this registration
+			// runs from Start, once the pod and IPAMClaim informers have
+			// synced: the live set it needs cannot be built before then.
 		}
 
 		var (
@@ -764,9 +748,85 @@ func (ncc *networkClusterController) Start(ctx context.Context) error {
 		}
 		ncc.podHandler = podHandler
 		klog.Infof("Cluster manager network controller %q completed watch Pods. Took: %v", ncc.GetNetworkName(), time.Since(start))
+
+		// Only now are the pod and IPAMClaim informers synced, which is
+		// what makes the live set trustworthy.
+		if ncc.externalIPAMAllocator != nil {
+			ncc.startExternalIPAMReconcile(ctx)
+		}
 	}
 
 	return nil
+}
+
+// externalIPAMReconcileInterval is how often the restart reconcile repeats.
+//
+// It repeats rather than running once because the first pass is the one most
+// likely to fail -- it runs while everything else is also starting -- and
+// because a release that fails during normal operation leaves an orphan that
+// nothing else will ever notice. The interval is long: an orphan costs an
+// address, not correctness, and every pass is a full listing.
+const externalIPAMReconcileInterval = 10 * time.Minute
+
+// startExternalIPAMReconcile runs the restart reconcile now and then
+// periodically until the controller stops.
+//
+// Pods deleted while cluster-manager was down leave allocations behind. Unlike
+// the built-in allocator there is no local bitmap whose absence reveals them:
+// the plugin is the only record, so the only way to find them is to walk its
+// listing and compare against what should be live.
+func (ncc *networkClusterController) startExternalIPAMReconcile(ctx context.Context) {
+	ncc.wg.Add(1)
+	go func() {
+		defer ncc.wg.Done()
+		ticker := time.NewTicker(externalIPAMReconcileInterval)
+		defer ticker.Stop()
+		for {
+			if err := ncc.reconcileExternalIPAM(ctx); err != nil {
+				// Not fatal: the next tick retries, and the cost of
+				// being wrong here is a leaked address, while the cost
+				// of acting on a bad live set is a running pod losing
+				// its own.
+				klog.Errorf("Failed to reconcile external IPAM allocations for network %q: %v",
+					ncc.GetNetworkName(), err)
+			}
+			select {
+			case <-ticker.C:
+			case <-ncc.stopChan:
+				return
+			case <-ctx.Done():
+				return
+			}
+		}
+	}()
+}
+
+// reconcileExternalIPAM releases every allocation this cluster holds on the
+// network that no live pod or IPAMClaim accounts for.
+//
+// The live set is built strictly: if any part of it cannot be determined the
+// whole reconcile is abandoned, because releasing against a set that is merely
+// incomplete would take addresses from running pods.
+func (ncc *networkClusterController) reconcileExternalIPAM(ctx context.Context) error {
+	pods, err := ncc.watchFactory.GetAllPods()
+	if err != nil {
+		return fmt.Errorf("failed to list pods: %w", err)
+	}
+
+	live, err := ncc.podAllocator.LiveAllocationOwners(pods)
+	if err != nil {
+		return fmt.Errorf("failed to determine live pod allocations: %w", err)
+	}
+
+	if ncc.ipamClaimReconciler != nil {
+		claimOwners, err := ncc.ipamClaimReconciler.LiveAllocationOwners()
+		if err != nil {
+			return fmt.Errorf("failed to determine live IPAMClaim allocations: %w", err)
+		}
+		live = live.Union(claimOwners)
+	}
+
+	return ncc.externalIPAMAllocator.ReleaseOrphans(ctx, live)
 }
 
 func (ncc *networkClusterController) Stop() {

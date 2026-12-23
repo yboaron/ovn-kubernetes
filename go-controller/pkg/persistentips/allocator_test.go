@@ -17,6 +17,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ktypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/ip"
 	"github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/ip/subnet"
@@ -434,6 +435,66 @@ func emptyDummyIPAMClaim(namespace string, claimName string, networkName string)
 		},
 	}
 }
+
+var _ = Describe("Live allocation owners", func() {
+	const (
+		networkName = "justanetwork"
+		namespace   = "ns1"
+	)
+
+	var (
+		stopChannel chan struct{}
+		teardown    func()
+	)
+
+	BeforeEach(func() {
+		stopChannel = make(chan struct{})
+		// Cleared per spec: a spec that never builds a lister must not
+		// run the previous spec's teardown against its own channel.
+		teardown = nil
+	})
+
+	AfterEach(func() {
+		close(stopChannel)
+		if teardown != nil {
+			teardown()
+		}
+	})
+
+	newReconciler := func(claims ...*ipamclaimsapi.IPAMClaim) *IPAMClaimReconciler {
+		netInfo, err := util.NewNetInfo(dummyNetconf(networkName))
+		Expect(err).NotTo(HaveOccurred())
+		var lister ipamclaimslister.IPAMClaimLister
+		lister, teardown = generateIPAMClaimsListerAndTeardownFunc(stopChannel, claims...)
+		return NewIPAMClaimReconciler(&ovnkclient.KubeOVN{Kube: ovnkclient.Kube{}}, netInfo, lister)
+	}
+
+	It("reports a claim whose pod is gone, which is the whole point of a persistent IP", func() {
+		claim := ipamClaimWithIPs(namespace, "claim1", networkName, "192.10.10.5/24")
+		Expect(newReconciler(claim).LiveAllocationOwners()).To(
+			Equal(sets.New(IPAMClaimOwner(claim))))
+	})
+
+	It("reports a claim that has no IPs yet, so a half-created claim is not reaped", func() {
+		claim := emptyDummyIPAMClaim(namespace, "claim1", networkName)
+		Expect(newReconciler(claim).LiveAllocationOwners()).To(
+			Equal(sets.New(IPAMClaimOwner(claim))))
+	})
+
+	It("ignores claims belonging to another network", func() {
+		mine := ipamClaimWithIPs(namespace, "mine", networkName, "192.10.10.5/24")
+		theirs := ipamClaimWithIPs(namespace, "theirs", "someothernetwork", "192.10.10.6/24")
+		Expect(newReconciler(mine, theirs).LiveAllocationOwners()).To(
+			Equal(sets.New(IPAMClaimOwner(mine))))
+	})
+
+	It("reports nothing when the network does not use claims at all", func() {
+		netInfo, err := util.NewNetInfo(dummyNetconf(networkName))
+		Expect(err).NotTo(HaveOccurred())
+		reconciler := NewIPAMClaimReconciler(&ovnkclient.KubeOVN{Kube: ovnkclient.Kube{}}, netInfo, nil)
+		Expect(reconciler.LiveAllocationOwners()).To(Equal(sets.New[string]()))
+	})
+})
 
 func ipamClaimWithIPs(namespace string, claimName string, networkName string, ips ...string) *ipamclaimsapi.IPAMClaim {
 	claim := emptyDummyIPAMClaim(namespace, claimName, networkName)

@@ -197,6 +197,67 @@ func (a *PodAllocator) Sync(ctx context.Context, objs []interface{}) error {
 	return nil
 }
 
+// LiveAllocationOwners returns the owner ID of every allocation the given pods
+// are entitled to keep on this network.
+//
+// It answers exactly one question -- "which owners must not be released?" --
+// and is the pod half of the restart reconcile; IPAMClaim reservations, which
+// outlive their pods, are the other half and are collected separately.
+//
+// The result is deliberately a superset where it is cheap to be one. A pod
+// that also holds an IPAMClaim contributes its pod-scoped ID here even though
+// the address is booked under the claim: naming an owner that holds nothing
+// costs a lookup miss, whereas omitting one that does costs a running pod its
+// address.
+//
+// Any error is returned rather than skipped. A caller that released orphans
+// from a partially built set would release addresses out from under running
+// pods, so an incomplete answer must be indistinguishable from no answer.
+func (a *PodAllocator) LiveAllocationOwners(pods []*corev1.Pod) (sets.Set[string], error) {
+	owners := sets.New[string]()
+	for _, pod := range pods {
+		// Mirrors the guards in reconcile(): an unscheduled or
+		// host-network pod never reaches allocation, and a completed pod
+		// has its address released in steady state, so neither holds one.
+		if !util.PodScheduled(pod) || util.PodWantsHostNetwork(pod) || util.PodCompleted(pod) {
+			continue
+		}
+
+		var activeNetwork util.NetInfo
+		var err error
+		if a.netInfo.IsPrimaryNetwork() {
+			activeNetwork, err = a.networkManager.GetActiveNetworkForNamespace(pod.Namespace)
+			if err != nil {
+				return nil, fmt.Errorf("failed looking for the active network of pod %s/%s: %w",
+					pod.Namespace, pod.Name, err)
+			}
+			if activeNetwork == nil {
+				return nil, fmt.Errorf("no active network found for pod %s/%s", pod.Namespace, pod.Name)
+			}
+		}
+
+		onNetwork, networkMap, err := util.GetPodNADToNetworkMappingWithActiveNetwork(
+			pod,
+			a.netInfo,
+			activeNetwork,
+			a.networkManager.GetNetworkNameForNADKey,
+			a.networkManager.GetPrimaryNADForNamespace,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get NAD to network mapping for pod %s/%s: %w",
+				pod.Namespace, pod.Name, err)
+		}
+		if !onNetwork {
+			continue
+		}
+
+		for nadKey := range networkMap {
+			owners.Insert(podIdAllocationName(nadKey, string(pod.UID)))
+		}
+	}
+	return owners, nil
+}
+
 func (a *PodAllocator) reconcile(ctx context.Context, old, new *corev1.Pod, releaseFromAllocator bool) error {
 	var pod *corev1.Pod
 	if old != nil {

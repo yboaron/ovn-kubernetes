@@ -16,6 +16,8 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
 	ipam "github.com/ovn-kubernetes/ovn-kubernetes/go-controller/pkg/allocator/ip"
@@ -41,6 +43,32 @@ type IPAllocator interface {
 // IPAMClaimOwner identifies a reservation that survives the pod using it.
 func IPAMClaimOwner(claim *ipamclaimsapi.IPAMClaim) string {
 	return "ipamclaim/" + string(claim.UID)
+}
+
+// LiveAllocationOwners returns the owner ID of every IPAMClaim on this
+// network, whether or not a pod currently references it.
+//
+// These reservations are why a restart reconcile cannot be driven off live
+// pods alone: an IPAMClaim deliberately outlives the pod that used it, so its
+// address has to survive a window in which no pod names it. Claims are
+// included regardless of Status.IPs -- a claim whose status is not written
+// yet still must not have an address taken from under it.
+func (icr *IPAMClaimReconciler) LiveAllocationOwners() (sets.Set[string], error) {
+	owners := sets.New[string]()
+	if icr.lister == nil {
+		return owners, nil
+	}
+	claims, err := icr.lister.List(labels.Everything())
+	if err != nil {
+		return nil, fmt.Errorf("failed to list IPAMClaims: %w", err)
+	}
+	for _, claim := range claims {
+		if claim.Spec.Network != icr.netInfo.GetNetworkName() {
+			continue
+		}
+		owners.Insert(IPAMClaimOwner(claim))
+	}
+	return owners, nil
 }
 
 type PersistentAllocations interface {
