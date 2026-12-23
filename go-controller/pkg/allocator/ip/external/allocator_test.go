@@ -104,7 +104,7 @@ func withPreconfiguredUDNAddresses(t *testing.T) {
 
 func newTestAllocator(t *testing.T, netInfo util.NetInfo) *Allocator {
 	t.Helper()
-	allocator, err := NewAllocator(netInfo, testCluster)
+	allocator, err := NewAllocator(netInfo, testCluster, "")
 	if err != nil {
 		t.Fatalf("NewAllocator: %v", err)
 	}
@@ -170,7 +170,7 @@ func TestNewAllocatorRejectsUnusableNetworks(t *testing.T) {
 				if newErr != nil {
 					t.Fatalf("NewNetInfo: %v", newErr)
 				}
-				_, err = NewAllocator(netInfo, testCluster)
+				_, err = NewAllocator(netInfo, testCluster, "")
 			}
 
 			if err == nil {
@@ -187,7 +187,7 @@ func TestNewAllocatorRequiresClusterName(t *testing.T) {
 	fake := newFakeServer(t)
 	netInfo := newExternalNetInfo(t, fake.URL)
 
-	_, err := NewAllocator(netInfo, "")
+	_, err := NewAllocator(netInfo, "", "")
 	if err == nil || !strings.Contains(err.Error(), "--cluster-name") {
 		t.Fatalf("expected the error to point at --cluster-name, got %v", err)
 	}

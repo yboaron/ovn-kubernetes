@@ -904,7 +904,7 @@ func (ncc *networkClusterController) deregisterExternalIPAM(ctx context.Context)
 		// was down. Build a throwaway client so the registration left
 		// by the previous process is still dropped.
 		var err error
-		allocator, err = external.NewAllocator(ncc.GetNetInfo(), config.ClusterManager.ClusterName)
+		allocator, err = external.NewAllocator(ncc.GetNetInfo(), config.ClusterManager.ClusterName, config.ClusterManager.ExternalIPAMCertDir)
 		if err != nil {
 			klog.Errorf("Failed to build an external IPAM client to deregister network %q: %v",
 				ncc.GetNetworkName(), err)
@@ -1197,7 +1197,7 @@ func (ncc *networkClusterController) clearInitialNodeNetworkUnavailableCondition
 // authority over it.
 func newIPAllocatorForNetwork(netInfo util.NetInfo) (subnet.Allocator, error) {
 	if netInfo.IPAMMode() == types.IPAMModeExternal {
-		return external.NewAllocator(netInfo, config.ClusterManager.ClusterName)
+		return external.NewAllocator(netInfo, config.ClusterManager.ClusterName, config.ClusterManager.ExternalIPAMCertDir)
 	}
 
 	ipAllocator := subnet.NewAllocator()

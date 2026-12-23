@@ -65,7 +65,12 @@ type Allocator struct {
 var _ subnet.Allocator = &Allocator{}
 
 // NewAllocator builds an allocator for a network whose ipam.mode is External.
-func NewAllocator(netInfo util.NetInfo, clusterName string) (*Allocator, error) {
+//
+// clusterName and certDir are this cluster's identity to the plugin: the name
+// appears in every request path, and the certificate in certDir is what the
+// plugin derives that identity from. They must agree, and NewAllocator fails
+// rather than let them disagree.
+func NewAllocator(netInfo util.NetInfo, clusterName, certDir string) (*Allocator, error) {
 	if netInfo.IPAMMode() != types.IPAMModeExternal {
 		return nil, fmt.Errorf("network %q does not use external IPAM", netInfo.GetNetworkName())
 	}
@@ -92,6 +97,7 @@ func NewAllocator(netInfo util.NetInfo, clusterName string) (*Allocator, error) 
 		CABundle:    cfg.CABundle,
 		Timeout:     time.Duration(cfg.TimeoutSeconds) * time.Second,
 		ClusterName: clusterName,
+		CertDir:     certDir,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("network %q: %w", netInfo.GetNetworkName(), err)

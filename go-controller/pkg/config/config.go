@@ -769,9 +769,11 @@ type ClusterManagerConfig struct {
 	// ExternalIPAMCertDir holds the client certificate (tls.crt, tls.key)
 	// this cluster presents to an external IPAM plugin.
 	//
-	// Accepted but unused in v1, which does not yet do mTLS: the directory
-	// is provisioned by Helm now so that enabling mTLS later is a
-	// client-side change only, with no redeploy of the Secret mount.
+	// The plugin takes the caller's identity from this certificate's Common
+	// Name, so it must equal ClusterName; cluster-manager refuses to start
+	// a network if they disagree, rather than let every request 403. Empty
+	// means no client certificate, which a plugin configured for mTLS
+	// refuses at the handshake.
 	ExternalIPAMCertDir string `gcfg:"external-ipam-cert-dir"`
 }
 

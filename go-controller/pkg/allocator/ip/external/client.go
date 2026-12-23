@@ -67,9 +67,14 @@ type ClientConfig struct {
 	Timeout time.Duration
 
 	// ClusterName is this cluster's identity, from --cluster-name. It
-	// appears in every path, and once mTLS lands the plugin will reject a
-	// request whose path disagrees with the client certificate.
+	// appears in every path, and with mTLS the plugin rejects a request
+	// whose path disagrees with the client certificate's Common Name.
 	ClusterName string
+
+	// CertDir holds the client certificate (tls.crt, tls.key) this cluster
+	// presents. Empty means no client certificate, which a plugin
+	// configured for mTLS will refuse at the handshake.
+	CertDir string
 
 	// Backoff overrides the retry schedule. Only set by tests, which would
 	// otherwise spend real seconds sleeping between attempts.
@@ -118,15 +123,25 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		TLSHandshakeTimeout:   10 * time.Second,
 		ExpectContinueTimeout: time.Second,
 	}
-	if len(cfg.CABundle) > 0 {
-		pool := x509.NewCertPool()
-		if !pool.AppendCertsFromPEM(cfg.CABundle) {
-			return nil, fmt.Errorf("external IPAM caBundle contains no valid PEM certificate")
+	if len(cfg.CABundle) > 0 || cfg.CertDir != "" {
+		tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+		if len(cfg.CABundle) > 0 {
+			pool := x509.NewCertPool()
+			if !pool.AppendCertsFromPEM(cfg.CABundle) {
+				return nil, fmt.Errorf("external IPAM caBundle contains no valid PEM certificate")
+			}
+			tlsConfig.RootCAs = pool
 		}
-		transport.TLSClientConfig = &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			RootCAs:    pool,
+		if cfg.CertDir != "" {
+			reloader, err := loadClientCertificate(cfg.CertDir, cfg.ClusterName)
+			if err != nil {
+				return nil, err
+			}
+			// Through the callback, not Certificates, so that a rotated
+			// certificate is picked up without a restart.
+			tlsConfig.GetClientCertificate = reloader.get
 		}
+		transport.TLSClientConfig = tlsConfig
 	}
 
 	timeout := cfg.Timeout
