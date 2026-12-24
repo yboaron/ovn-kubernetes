@@ -70,9 +70,10 @@ spec:
           name: ovnkube-config
           readOnly: true
         {{- if and .Values.global.externalIPAM .Values.global.externalIPAM.enabled .Values.global.externalIPAM.certSecretName }}
-        # Client certificate for the external IPAM plugin. Mounted now so
-        # that turning on mTLS later needs no redeploy; the client does not
-        # read it yet.
+        # Client certificate this cluster presents to the external IPAM
+        # plugin. Its Common Name must equal externalIPAM.clusterName: the
+        # plugin takes the caller's identity from the certificate, and
+        # cluster-manager refuses to start a network if the two disagree.
         - mountPath: /etc/ovn-external-ipam
           name: external-ipam-cert
           readOnly: true
